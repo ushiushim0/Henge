@@ -768,7 +768,11 @@ void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
             s[7] = 0;
         }
     }
+    /* With the queue full (a busy guest that is sent much typing), the newest report takes the
+       last place: a keystroke between may be lost, but the keys' final state always arrives
+       (dropping it left a key held, which macOS then repeated without end). */
     if (d->rtail - d->rhead < HV_XHCI_REPORTS) memcpy(d->reports[d->rtail++ % HV_XHCI_REPORTS], s, 8);
+    else memcpy(d->reports[(d->rtail - 1) % HV_XHCI_REPORTS], s, 8);
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
 }
@@ -788,6 +792,9 @@ void hv_xhci_tablet(HvXhci *x, uint16_t ax, uint16_t ay, uint8_t buttons, int8_t
     else if (d->rtail - d->rhead < HV_XHCI_REPORTS) {
         memcpy(d->reports[d->rtail++ % HV_XHCI_REPORTS], rep, 8);
         d->tail_moves = moves;
+    } else { /* full: the newest state takes the last place, so a released button is never lost */
+        memcpy(d->reports[(d->rtail - 1) % HV_XHCI_REPORTS], rep, 8);
+        d->tail_moves = 0;
     }
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);

@@ -16,7 +16,7 @@
 #define HV_XHCI_DEVS 2 /* 0 the keyboard (port 1), 1 the tablet (port 2) */
 #define HV_XHCI_INTRS 4
 #define HV_XHCI_EPS 32 /* device context index 1..31 */
-#define HV_XHCI_REPORTS 256
+#define HV_XHCI_REPORTS 1024
 
 typedef struct HvXhciRing {
     uint64_t dequeue; /* guest PA of the next TRB */
