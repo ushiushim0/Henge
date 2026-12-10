@@ -2,12 +2,17 @@
 
 #include <TargetConditionals.h>
 #include <libkern/OSCacheControl.h>
+#ifdef __APPLE__
 #include <mach/mach.h>
+#endif
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
+#ifdef __APPLE__
 /* The split shape on a host that can make it itself: plain RW memory, an
    alias, and the original turned R-X. Works for macOS binaries without the
    hardened runtime; on iOS the executable half has to come from a debugger. */
@@ -26,9 +31,49 @@ static int open_split(HvJitRegion *region, size_t bytes) {
     region->owned = 1;
     return 0;
 }
+#else
+/* Linux (Android): the iOS shape from a memfd mapped twice, R-X and RW-. Nothing
+   has to grant it; SELinux decides whether a shared mapping may be executable. */
+static int open_split(HvJitRegion *region, size_t bytes) {
+    int fd = memfd_create("henge-jit", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    void *rx = MAP_FAILED, *rw = MAP_FAILED;
+    if (ftruncate(fd, (off_t)bytes) == 0) {
+        rx = mmap(NULL, bytes, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        rw = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    close(fd);
+    if (rx == MAP_FAILED || rw == MAP_FAILED) {
+        if (rx != MAP_FAILED) munmap(rx, bytes);
+        if (rw != MAP_FAILED) munmap(rw, bytes);
+        return -1;
+    }
+    if (hv_jit_region_attach(region, rx, rw, bytes) != 0) return -1;
+    region->owned = 1;
+    return 0;
+}
+
+/* Linux's other shape: one anonymous RWX mapping (rw_diff 0), where SELinux allows execmem. */
+static int open_rwx(HvJitRegion *region, size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    region->base = p;
+    region->capacity = bytes / sizeof(uint32_t);
+    region->owned = 1;
+    return 0;
+}
+#endif
 
 int hv_jit_region_open(HvJitRegion *region, size_t bytes) {
     memset(region, 0, sizeof *region);
+#ifndef __APPLE__
+    /* HV_JIT_RWX=1: the single RWX mapping; otherwise the split one, and RWX if that is refused. */
+    if (getenv("HV_JIT_RWX") && !getenv("HV_JIT_SPLIT")) return open_rwx(region, bytes);
+    if (open_split(region, bytes) == 0) return 0;
+    if (getenv("HV_JIT_SPLIT")) return -1;
+    fprintf(stderr, "hengevm: no split JIT mapping (memfd RX + RW, %zu bytes); the JIT region is one RWX mapping\n", bytes);
+    return open_rwx(region, bytes);
+#else
     if (getenv("HV_JIT_SPLIT")) return open_split(region, bytes);
 #if TARGET_OS_OSX
     void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
@@ -39,6 +84,7 @@ int hv_jit_region_open(HvJitRegion *region, size_t bytes) {
     return 0;
 #else
     return open_split(region, bytes); /* works only where nothing enforces code signing (tests on a jailbroken device) */
+#endif
 #endif
 }
 

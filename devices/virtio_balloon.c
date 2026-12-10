@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __linux__
+#include <linux/falloc.h>
+#endif
 
 #define INFLATEQ 0
 #define DEFLATEQ 1
@@ -20,6 +23,7 @@
    anything under memory pressure (measured on the Mac: given-back pages were dropped, kept pages compressed). */
 static void give_back(HvVirtioBalloon *b, uint64_t off, uint64_t len) {
     int bad;
+#ifdef __APPLE__
     if (b->ram_fd >= 0) {
         struct fpunchhole ph = {.fp_flags = 0, .reserved = 0, .fp_offset = (off_t)off, .fp_length = (off_t)len};
         bad = fcntl(b->ram_fd, F_PUNCHHOLE, &ph) != 0;
@@ -27,6 +31,13 @@ static void give_back(HvVirtioBalloon *b, uint64_t off, uint64_t len) {
     } else {
         bad = madvise(b->ram + off, len, MADV_FREE_REUSABLE) != 0;
     }
+#else
+    /* Linux: a file's pages go as a hole; anonymous pages are freed lazily (MADV_FREE), and read as zero
+       once the kernel has taken them, which the guest allows for pages it gave away. MADV_FREE takes only
+       private anonymous memory: shared memory the balloon was not told the file of goes as a hole too. */
+    if (b->ram_fd >= 0) bad = fallocate(b->ram_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) != 0;
+    else bad = madvise(b->ram + off, len, MADV_FREE) != 0 && (errno != EINVAL || madvise(b->ram + off, len, MADV_REMOVE) != 0);
+#endif
     if (bad) {
         if (b->failed++ < 4) fprintf(stderr, "hengevm: balloon: giving back %llu KB at +%llx failed: %s\n",
                                      (unsigned long long)(len >> 10), (unsigned long long)off, strerror(errno));
@@ -36,7 +47,11 @@ static void give_back(HvVirtioBalloon *b, uint64_t off, uint64_t len) {
 }
 
 static void take_back(HvVirtioBalloon *b, uint64_t off, uint64_t len) {
+#ifdef __APPLE__
     if (b->ram_fd < 0) madvise(b->ram + off, len, MADV_FREE_REUSE); /* the guest has them again: count them as used */
+#else
+    (void)off; /* Linux: a page MADV_FREE left is the process's again as soon as it is written */
+#endif
     b->taken_back += len / HOST_PAGE;
 }
 

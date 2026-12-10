@@ -43,7 +43,7 @@ enum { CC_SUCCESS = 1, CC_TRB_ERROR = 5, CC_STALL = 6, CC_SLOTS_FULL = 9, CC_SHO
 #define PORT_CHANGES (PORT_CSC | PORT_PEC | PORT_WRC | PORT_OCC | PORT_PRC | PORT_PLC | PORT_CEC)
 #define SPEED_FULL 1
 
-#define KBD_DCI_IN 3 /* endpoint 1 IN */
+#define DCI_IN 3 /* endpoint 1 IN, on both devices */
 
 /* ---- the keyboard's descriptors (USB HID 1.11 boot keyboard) ---- */
 
@@ -68,6 +68,44 @@ static const uint8_t config_desc[34] = {
 };
 
 static const char *const strings[] = {NULL, "HengeVM", "HengeVM USB Keyboard", "1"};
+
+/* ---- the tablet's (an absolute pointer, as QEMU's usb-tablet; macOS's generic HID driver takes it):
+   reports of 7 bytes, buttons, x, y (0..32767 across the screen), wheel, pan ---- */
+
+static const uint8_t tab_report_desc[] = {
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,       /* Generic Desktop, Mouse, Application */
+    0x09, 0x01, 0xa1, 0x00,                   /* Pointer, Physical */
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, /* 3 buttons */
+    0x95, 0x01, 0x75, 0x05, 0x81, 0x01,       /* 5 bits of padding */
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, /* X, Y absolute */
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, /* wheel, relative */
+    0x05, 0x0c, 0x0a, 0x38, 0x02, 0x81, 0x06, /* Consumer AC Pan, relative */
+    0xc0, 0xc0,
+};
+
+static const uint8_t tab_device_desc[18] = {
+    18, 1, 0x00, 0x02, 0, 0, 0, 64,
+    0x27, 0x06, 0x01, 0x00,                   /* QEMU's tablet: vendor 0x0627, product 0x0001 */
+    0x00, 0x01, 1, 2, 3, 1,
+};
+
+static const uint8_t tab_config_desc[34] = {
+    9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+    9, 4, 0, 0, 1, 3, 0, 0, 0,                /* interface 0: HID, no boot protocol */
+    9, 0x21, 0x11, 0x01, 0, 1, 0x22, sizeof tab_report_desc, 0,
+    7, 5, 0x81, 3, 8, 0, 4,                   /* EP1 IN, interrupt, 8 bytes, every 4 ms: a touch follows the finger */
+};
+
+static const char *const tab_strings[] = {NULL, "HengeVM", "HengeVM Touch Screen", "1"};
+
+static const struct UsbDesc {
+    const uint8_t *device, *config, *report;
+    int report_len, input_len;
+    const char *const *strings;
+} descs[HV_XHCI_DEVS] = {
+    {device_desc, config_desc, report_desc, sizeof report_desc, 8, strings},
+    {tab_device_desc, tab_config_desc, tab_report_desc, sizeof tab_report_desc, 7, tab_strings},
+};
 
 static int xlog(void) {
     static int on = -1;
@@ -187,7 +225,9 @@ static void set_ep_state(HvXhci *x, int slot, int dci, uint32_t state) {
 
 /* Answer a SETUP on endpoint 0. Returns the reply length (data to send for IN
    requests), or -1 to stall. */
-static int control(HvXhci *x, const uint8_t setup[8], uint8_t *out, int max) {
+static int control(HvXhci *x, int dev, const uint8_t setup[8], uint8_t *out, int max) {
+    struct HvXhciDev *d = &x->dev[dev];
+    const struct UsbDesc *u = &descs[dev];
     uint8_t type = setup[0], req = setup[1];
     uint16_t value = (uint16_t)(setup[2] | setup[3] << 8);
     if (xlog()) fprintf(stderr, "xhci: request %02x %02x value %04x len %u\n", type, req, value, setup[6] | setup[7] << 8);
@@ -196,14 +236,14 @@ static int control(HvXhci *x, const uint8_t setup[8], uint8_t *out, int max) {
     uint8_t tmp[64];
     if (type == 0x80 && req == 6) { /* GET_DESCRIPTOR (device) */
         uint8_t dt = value >> 8, idx = value & 0xff;
-        if (dt == 1) src = device_desc, len = sizeof device_desc;
-        else if (dt == 2) src = config_desc, len = sizeof config_desc;
+        if (dt == 1) src = u->device, len = 18;
+        else if (dt == 2) src = u->config, len = 34;
         else if (dt == 3) {
             if (idx == 0) {
                 tmp[0] = 4, tmp[1] = 3, tmp[2] = 0x09, tmp[3] = 0x04; /* English (US) */
                 src = tmp, len = 4;
-            } else if (idx < sizeof strings / sizeof strings[0]) {
-                const char *s = strings[idx];
+            } else if (idx < 4) {
+                const char *s = u->strings[idx];
                 int n = (int)strlen(s);
                 tmp[0] = (uint8_t)(2 + 2 * n), tmp[1] = 3;
                 for (int i = 0; i < n; i++) tmp[2 + 2 * i] = (uint8_t)s[i], tmp[3 + 2 * i] = 0;
@@ -213,8 +253,8 @@ static int control(HvXhci *x, const uint8_t setup[8], uint8_t *out, int max) {
         } else
             return -1; /* no device qualifier: full speed only */
     } else if (type == 0x81 && req == 6) { /* GET_DESCRIPTOR (interface): HID, report */
-        if ((value >> 8) == 0x22) src = report_desc, len = sizeof report_desc;
-        else if ((value >> 8) == 0x21) src = config_desc + 18, len = 9;
+        if ((value >> 8) == 0x22) src = u->report, len = u->report_len;
+        else if ((value >> 8) == 0x21) src = u->config + 18, len = 9;
         else return -1;
     } else if (type == 0x80 && req == 0) { /* GET_STATUS */
         tmp[0] = 0, tmp[1] = 0;
@@ -223,16 +263,16 @@ static int control(HvXhci *x, const uint8_t setup[8], uint8_t *out, int max) {
         tmp[0] = 0, tmp[1] = 0;
         src = tmp, len = 2;
     } else if (type == 0x80 && req == 8) { /* GET_CONFIGURATION */
-        tmp[0] = (uint8_t)x->configured;
+        tmp[0] = (uint8_t)d->configured;
         src = tmp, len = 1;
     } else if (type == 0x00 && req == 9) { /* SET_CONFIGURATION */
-        x->configured = value & 0xff;
+        d->configured = value & 0xff;
         return 0;
     } else if (type == 0x81 && req == 10) { /* GET_INTERFACE */
         tmp[0] = 0;
         src = tmp, len = 1;
     } else if (type == 0xa1 && req == 1) { /* GET_REPORT */
-        src = x->state, len = 8;
+        src = d->state, len = u->input_len;
     } else if (type == 0xa1 && (req == 2 || req == 3)) { /* GET_IDLE, GET_PROTOCOL */
         tmp[0] = req == 3 ? 1 : 0;
         src = tmp, len = 1;
@@ -248,9 +288,11 @@ static int control(HvXhci *x, const uint8_t setup[8], uint8_t *out, int max) {
     return len;
 }
 
-/* Run the control transfers queued on the keyboard's endpoint 0. */
-static void run_ep0(HvXhci *x, int slot) {
-    HvXhciRing *r = &x->ep[1];
+/* Run the control transfers queued on a device's endpoint 0. */
+static void run_ep0(HvXhci *x, int dev) {
+    struct HvXhciDev *d = &x->dev[dev];
+    int slot = d->slot;
+    HvXhciRing *r = &d->ep[1];
     uint32_t trb[4];
     uint64_t at;
     uint8_t setup[8], reply[256];
@@ -261,13 +303,13 @@ static void run_ep0(HvXhci *x, int slot) {
         if (type == TRB_SETUP) {
             memcpy(setup, trb, 8);
             uint16_t wlen = (uint16_t)(setup[6] | setup[7] << 8);
-            reply_len = control(x, setup, reply, wlen < sizeof reply ? wlen : (int)sizeof reply);
+            reply_len = control(x, dev, setup, reply, wlen < sizeof reply ? wlen : (int)sizeof reply);
             stalled = reply_len < 0;
             ring_advance(r);
             if (stalled) {
                 transfer_event(x, at, CC_STALL, 0, slot, 1);
                 set_ep_state(x, slot, 1, 2); /* halted */
-                x->ep_running[1] = 0;
+                d->ep_running[1] = 0;
                 return;
             }
             if (ioc) transfer_event(x, at, CC_SUCCESS, 0, slot, 1);
@@ -295,38 +337,46 @@ static void run_ep0(HvXhci *x, int slot) {
     }
 }
 
-/* Give waiting key reports to the interrupt IN endpoint's posted transfers. */
-static void run_ep_in(HvXhci *x) {
-    int slot = x->kbd_slot;
-    if (!slot || !x->ep_running[KBD_DCI_IN]) return;
-    HvXhciRing *r = &x->ep[KBD_DCI_IN];
+/* Give a device's waiting reports to its interrupt IN endpoint's posted transfers. */
+static void run_ep_in(HvXhci *x, int dev) {
+    struct HvXhciDev *d = &x->dev[dev];
+    int slot = d->slot;
+    if (!slot || !d->ep_running[DCI_IN]) return;
+    HvXhciRing *r = &d->ep[DCI_IN];
     uint32_t trb[4];
     uint64_t at;
+    uint32_t len = (uint32_t)descs[dev].input_len;
     pthread_mutex_lock(&x->mu);
-    while (x->rhead != x->rtail && ring_peek(x, r, trb, &at)) {
+    while (d->rhead != d->rtail && ring_peek(x, r, trb, &at)) {
         int type = (trb[3] >> 10) & 0x3f;
         ring_advance(r);
         if (type != TRB_NORMAL) continue;
         uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
         uint32_t want = trb[2] & 0x1ffff;
-        uint32_t n = want < 8 ? want : 8;
-        wr(x, buf, x->reports[x->rhead % HV_XHCI_REPORTS], n);
-        x->rhead++;
+        uint32_t n = want < len ? want : len;
+        wr(x, buf, d->reports[d->rhead % HV_XHCI_REPORTS], n);
+        d->rhead++;
+        if (d->rhead == d->rtail) d->tail_moves = 0;
         x->delivered++;
-        transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, KBD_DCI_IN);
+        transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, DCI_IN);
     }
     pthread_mutex_unlock(&x->mu);
 }
 
 /* ---- commands ---- */
 
-static void init_ring_from_ctx(HvXhci *x, int slot, int dci) {
+static void init_ring_from_ctx(HvXhci *x, struct HvXhciDev *d, int slot, int dci) {
     uint64_t ctx = out_ctx(x, slot) + 32ull * dci;
     uint64_t deq;
     rd(x, ctx + 8, &deq, 8);
-    x->ep[dci].dequeue = deq & ~0xfull;
-    x->ep[dci].ccs = (int)(deq & 1);
-    x->ep_running[dci] = 1;
+    d->ep[dci].dequeue = deq & ~0xfull;
+    d->ep[dci].ccs = (int)(deq & 1);
+    d->ep_running[dci] = 1;
+}
+
+/* The device a slot was addressed for, or NULL. */
+static struct HvXhciDev *slot_dev(HvXhci *x, int slot) {
+    return slot >= 1 && slot <= HV_XHCI_SLOTS && x->slot_dev[slot] ? &x->dev[x->slot_dev[slot] - 1] : NULL;
 }
 
 static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
@@ -335,7 +385,8 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     rd(x, input + 32, slot_ctx, 32);
     rd(x, input + 64, ep0, 32);
     int port = slot_ctx[6]; /* root hub port number, dword 1 bits 23:16 */
-    if (port != 1) return CC_TRB_ERROR;
+    if (port < 1 || port > HV_XHCI_DEVS) return CC_TRB_ERROR;
+    struct HvXhciDev *d = &x->dev[port - 1];
     uint32_t dw3 = (uint32_t)(bsr ? 1 : 2) << 27 | (uint32_t)(bsr ? 0 : slot); /* default or addressed; address = slot */
     memcpy(slot_ctx + 12, &dw3, 4);
     uint32_t e0 = 0;
@@ -344,21 +395,24 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     memcpy(ep0, &e0, 4);
     wr(x, out, slot_ctx, 32);
     wr(x, out + 32, ep0, 32);
-    x->kbd_slot = slot;
-    init_ring_from_ctx(x, slot, 1);
+    d->slot = slot;
+    x->slot_dev[slot] = port;
+    init_ring_from_ctx(x, d, slot, 1);
     return CC_SUCCESS;
 }
 
 static int configure_endpoints(HvXhci *x, int slot, uint64_t input, int deconfigure) {
+    struct HvXhciDev *d = slot_dev(x, slot);
+    if (!d) return CC_TRB_ERROR;
     uint64_t out = out_ctx(x, slot);
     if (deconfigure) {
-        for (int dci = 2; dci < HV_XHCI_EPS; dci++) x->ep_running[dci] = 0;
+        for (int dci = 2; dci < HV_XHCI_EPS; dci++) d->ep_running[dci] = 0;
         return CC_SUCCESS;
     }
     uint32_t drop = rd32(x, input), add = rd32(x, input + 4);
     for (int dci = 2; dci < HV_XHCI_EPS; dci++) {
         if (drop & (1u << dci)) {
-            x->ep_running[dci] = 0;
+            d->ep_running[dci] = 0;
             uint8_t zero[32] = {0};
             wr(x, out + 32ull * dci, zero, 32);
         }
@@ -370,7 +424,7 @@ static int configure_endpoints(HvXhci *x, int slot, uint64_t input, int deconfig
             e0 = (e0 & ~7u) | 1;
             memcpy(ep, &e0, 4);
             wr(x, out + 32ull * dci, ep, 32);
-            init_ring_from_ctx(x, slot, dci);
+            init_ring_from_ctx(x, d, slot, dci);
         }
     }
     if (add & 1) { /* slot context: context entries and friends */
@@ -395,6 +449,7 @@ static void run_commands(HvXhci *x) {
         int slot = (int)(trb[3] >> 24);
         uint64_t ptr = ((uint64_t)trb[1] << 32 | trb[0]) & ~0xfull;
         int cc = CC_SUCCESS;
+        struct HvXhciDev *d = slot_dev(x, slot);
         if (xlog()) fprintf(stderr, "xhci: command %d slot %d ptr %llx dw3 %08x\n", type, slot, (unsigned long long)ptr, trb[3]);
         switch (type) {
         case TRB_ENABLE_SLOT: {
@@ -409,11 +464,11 @@ static void run_commands(HvXhci *x) {
             continue;
         }
         case TRB_DISABLE_SLOT:
-            if (slot >= 1 && slot <= HV_XHCI_SLOTS) x->slot_used[slot] = 0;
-            if (slot == x->kbd_slot) {
-                x->kbd_slot = 0;
-                memset(x->ep_running, 0, sizeof x->ep_running);
+            if (d) {
+                d->slot = 0;
+                memset(d->ep_running, 0, sizeof d->ep_running);
             }
+            if (slot >= 1 && slot <= HV_XHCI_SLOTS) x->slot_used[slot] = 0, x->slot_dev[slot] = 0;
             break;
         case TRB_ADDRESS_DEVICE:
             cc = address_device(x, slot, ptr, (trb[3] >> 9) & 1);
@@ -437,26 +492,29 @@ static void run_commands(HvXhci *x) {
         }
         case TRB_STOP_EP: {
             int dci = (trb[3] >> 16) & 0x1f;
-            x->ep_running[dci] = 0;
+            if (!d) break;
+            d->ep_running[dci] = 0;
             set_ep_state(x, slot, dci, 3);
             /* The dequeue pointer goes back into the context for the driver to read. */
-            uint64_t deq = x->ep[dci].dequeue | (uint64_t)x->ep[dci].ccs;
+            uint64_t deq = d->ep[dci].dequeue | (uint64_t)d->ep[dci].ccs;
             wr(x, out_ctx(x, slot) + 32ull * dci + 8, &deq, 8);
             break;
         }
         case TRB_SET_TR_DEQUEUE: {
             int dci = (trb[3] >> 16) & 0x1f;
             uint64_t p = (uint64_t)trb[1] << 32 | trb[0];
-            x->ep[dci].dequeue = p & ~0xfull;
-            x->ep[dci].ccs = (int)(p & 1);
+            if (!d) break;
+            d->ep[dci].dequeue = p & ~0xfull;
+            d->ep[dci].ccs = (int)(p & 1);
             wr(x, out_ctx(x, slot) + 32ull * dci + 8, &p, 8);
             break;
         }
         case TRB_RESET_DEVICE: {
-            for (int dci = 2; dci < HV_XHCI_EPS; dci++) x->ep_running[dci] = 0;
+            if (!d) break;
+            for (int dci = 2; dci < HV_XHCI_EPS; dci++) d->ep_running[dci] = 0;
             uint32_t dw3 = (uint32_t)1 << 27; /* default state, address 0 */
             wr(x, out_ctx(x, slot) + 12, &dw3, 4);
-            x->configured = 0;
+            d->configured = 0;
             break;
         }
         case TRB_NOOP_CMD:
@@ -473,8 +531,10 @@ static void run_commands(HvXhci *x) {
 /* ---- ports ---- */
 
 static void port_connect(HvXhci *x) {
-    x->portsc[0] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)SPEED_FULL << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
-    port_event(x, 0);
+    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)SPEED_FULL << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        port_event(x, p);
+    }
 }
 
 static void port_write(HvXhci *x, int p, uint32_t v) {
@@ -513,10 +573,15 @@ static void reset(HvXhci *x) {
     memset(x->intr, 0, sizeof x->intr);
     for (int i = 0; i < HV_XHCI_INTRS; i++) x->intr[i].pcs = 1;
     memset(x->slot_used, 0, sizeof x->slot_used);
-    memset(x->ep_running, 0, sizeof x->ep_running);
-    x->kbd_slot = 0;
-    x->configured = 0;
-    x->portsc[0] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)SPEED_FULL << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+    memset(x->slot_dev, 0, sizeof x->slot_dev);
+    for (int i = 0; i < HV_XHCI_DEVS; i++) {
+        struct HvXhciDev *d = &x->dev[i];
+        d->slot = 0;
+        d->configured = 0;
+        memset(d->ep_running, 0, sizeof d->ep_running);
+    }
+    for (int p = 0; p < HV_XHCI_PORTS; p++)
+        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)SPEED_FULL << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     update_irq(x);
 }
 
@@ -602,7 +667,8 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             if ((v & 1) && !(x->usbcmd & 1)) { /* run */
                 x->usbcmd = (uint32_t)v;
                 x->usbsts &= ~1u;
-                if (x->portsc[0] & PORT_CSC) port_event(x, 0);
+                for (int p = 0; p < HV_XHCI_PORTS; p++)
+                    if (x->portsc[p] & PORT_CSC) port_event(x, p);
             } else if (!(v & 1)) {
                 x->usbcmd = (uint32_t)v;
                 x->usbsts |= 1;
@@ -667,16 +733,18 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
         if (slot == 0) {
             x->cmd_running = 1;
             run_commands(x);
-        } else if (slot == x->kbd_slot) {
+        } else if (slot_dev(x, slot) && slot_dev(x, slot)->slot == slot) {
+            struct HvXhciDev *d = slot_dev(x, slot);
+            int dev = (int)(d - x->dev);
             int dci = (int)(v & 0xff);
             if (dci < 1 || dci >= HV_XHCI_EPS) return;
             /* A doorbell starts a stopped endpoint again (a halted one waits for Reset Endpoint). */
             uint32_t state = rd32(x, out_ctx(x, slot) + 32ull * dci) & 7;
             if (state == 2) return;
             if (state != 1) set_ep_state(x, slot, dci, 1);
-            x->ep_running[dci] = 1;
-            if (dci == 1) run_ep0(x, slot);
-            else if (dci == KBD_DCI_IN) run_ep_in(x);
+            d->ep_running[dci] = 1;
+            if (dci == 1) run_ep0(x, dev);
+            else if (dci == DCI_IN) run_ep_in(x, dev);
         }
     }
 }
@@ -684,7 +752,8 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
     if (!x || !usage) return;
     pthread_mutex_lock(&x->mu);
-    uint8_t *s = x->state;
+    struct HvXhciDev *d = &x->dev[0];
+    uint8_t *s = d->state;
     if (usage >= 0xe0 && usage <= 0xe7) { /* modifiers live in byte 0 */
         uint8_t bit = (uint8_t)(1u << (usage - 0xe0));
         s[0] = down ? s[0] | bit : s[0] & ~bit;
@@ -699,7 +768,27 @@ void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
             s[7] = 0;
         }
     }
-    if (x->rtail - x->rhead < HV_XHCI_REPORTS) memcpy(x->reports[x->rtail++ % HV_XHCI_REPORTS], s, 8);
+    if (d->rtail - d->rhead < HV_XHCI_REPORTS) memcpy(d->reports[d->rtail++ % HV_XHCI_REPORTS], s, 8);
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+}
+
+void hv_xhci_tablet(HvXhci *x, uint16_t ax, uint16_t ay, uint8_t buttons, int8_t wheel, int8_t pan) {
+    if (!x) return;
+    if (ax > 32767) ax = 32767;
+    if (ay > 32767) ay = 32767;
+    uint8_t rep[8] = {buttons & 7, (uint8_t)ax, (uint8_t)(ax >> 8), (uint8_t)ay, (uint8_t)(ay >> 8), (uint8_t)wheel, (uint8_t)pan, 0};
+    pthread_mutex_lock(&x->mu);
+    struct HvXhciDev *d = &x->dev[1];
+    int moves = rep[0] == d->state[0] && !wheel && !pan; /* only the position changed */
+    memcpy(d->state, rep, 8);
+    d->state[5] = d->state[6] = 0;
+    if (moves && d->tail_moves && d->rhead != d->rtail) /* a newer position replaces the waiting one */
+        memcpy(d->reports[(d->rtail - 1) % HV_XHCI_REPORTS], rep, 8);
+    else if (d->rtail - d->rhead < HV_XHCI_REPORTS) {
+        memcpy(d->reports[d->rtail++ % HV_XHCI_REPORTS], rep, 8);
+        d->tail_moves = moves;
+    }
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
 }
@@ -713,7 +802,7 @@ static const uint8_t linux_to_hid[256] = {
     0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xe5, 0x55, 0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
     0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f, 0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59,
     0x5a, 0x5b, 0x62, 0x63, 0x00, 0x00, 0x00, 0x44, 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x58, 0xe4, 0x54, 0x00, 0xe6, 0x00, 0x4a, 0x52, 0x4b, 0x50, 0x4f, 0x4d, 0x51, 0x4e, 0x49, 0x00,
+    0x58, 0xe4, 0x54, 0x00, 0xe6, 0x00, 0x4a, 0x52, 0x4b, 0x50, 0x4f, 0x4d, 0x51, 0x4e, 0x49, 0x4c,
     0x00, 0x7f, 0x81, 0x80, 0x66, 0x67, 0x00, 0x48, 0x00, 0x85, 0x00, 0x00, 0x00, 0xe3, 0xe7, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -730,8 +819,9 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down) {
 }
 
 void hv_xhci_poll(HvXhci *x) {
-    if (!x || x->rhead == x->rtail) return;
-    run_ep_in(x);
+    if (!x) return;
+    for (int i = 0; i < HV_XHCI_DEVS; i++)
+        if (x->dev[i].rhead != x->dev[i].rtail) run_ep_in(x, i);
 }
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {

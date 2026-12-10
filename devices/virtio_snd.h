@@ -6,15 +6,14 @@
 
 #include "virtio.h"
 
-/* virtio-snd (virtio 1.2, section 5.14) with one output stream: what
-   Virtualization.framework's VZVirtioSoundDeviceConfiguration gives a macOS
-   guest, which AppleVirtIOSound drives.
+/* virtio-snd (virtio 1.2, section 5.14) with one output stream (0) and one
+   capture/microphone stream (1): what Virtualization.framework's
+   VZVirtioSoundDeviceConfiguration gives a macOS guest (AppleVirtIOSound).
 
-   The guest's PCM goes into a ring here; a host backend (CoreAudio on the Mac)
-   pulls it out on its own thread with hv_virtio_snd_pull. A transmit buffer goes
-   back to the guest only once its audio has been pulled, which is what paces the
-   guest's audio clock. Without a backend the ring drains at the stream's rate by
-   the wall clock, so the guest still runs at the right speed. */
+   Playback: guest PCM goes into `ring`; host backend pulls it with
+   hv_virtio_snd_pull. Capture: host backend pushes mic PCM into `rx_ring` with
+   hv_virtio_snd_push_rx; hv_virtio_snd_poll fills and returns RXQ buffers.
+   Without a host backend, each stream paces itself by the wall clock. */
 #define HV_VSND_RING (1u << 18)   /* bytes: over a second of 48 kHz stereo 16-bit */
 #define HV_VSND_PENDING 64
 
@@ -26,20 +25,23 @@
 #define HV_VSND_RATE_48000 7
 
 typedef struct HvVirtioSndBackend {
-    /* Called on the CPU thread. Return 0 if the host can play this. */
+    /* Output stream (0): called on the CPU thread. Return 0 if the host can play this. */
     int (*start)(void *opaque, unsigned channels, unsigned format, unsigned rate_hz);
     void (*stop)(void *opaque);
     void *opaque;
+    /* Input stream (1): optional capture backend. Return 0 if the host can record this. */
+    int (*rx_start)(void *opaque, unsigned channels, unsigned format, unsigned rate_hz);
+    void (*rx_stop)(void *opaque);
 } HvVirtioSndBackend;
 
 typedef struct HvVirtioSnd {
     HvVirtio vio;
     HvVirtioSndBackend backend;
-    /* the output stream's parameters (set by PCM_SET_PARAMS) */
+    /* Output stream (stream 0) parameters (set by PCM_SET_PARAMS) */
     unsigned channels, format, rate, frame_bytes, rate_hz;
     uint32_t buffer_bytes, period_bytes;
-    int prepared, running;
-    /* ring: written by the CPU thread, read by the backend */
+    int prepared, running, backend_active;
+    /* ring: written by the CPU thread, read by the output backend */
     uint8_t *ring;
     _Atomic uint64_t written, consumed;
     uint64_t clock_start_ns, clock_start_consumed; /* no backend: wall-clock drain */
@@ -48,12 +50,26 @@ typedef struct HvVirtioSnd {
     uint64_t pending_end[HV_VSND_PENDING]; /* `written` after this buffer's data */
     uint32_t phead, pcopy, ptail; /* pcopy: next one whose audio is not yet in the ring */
     uint64_t underruns, xfers;
+
+    /* Capture stream (stream 1) parameters (set by PCM_SET_PARAMS) */
+    unsigned rx_channels, rx_format, rx_rate, rx_frame_bytes, rx_rate_hz;
+    uint32_t rx_buffer_bytes, rx_period_bytes;
+    int rx_prepared, rx_running, rx_backend_active;
+    /* rx_ring: written by the capture backend, read by the CPU thread */
+    uint8_t *rx_ring;
+    _Atomic uint64_t rx_written, rx_consumed;
+    uint64_t rx_clock_start_ns, rx_clock_start_bytes; /* no backend: wall-clock silence */
+    HvVirtqElem rx_pending[HV_VSND_PENDING];
+    uint32_t rx_phead, rx_ptail;
+    uint64_t rx_overruns, rx_xfers;
 } HvVirtioSnd;
 
 HvVirtioSnd *hv_virtio_snd_create(HvMachine *m, HvPcie *bus);
-/* CPU thread, each tick: return played buffers to the guest. */
+/* CPU thread, each tick: return played TX buffers and fill/return RX buffers. */
 void hv_virtio_snd_poll(HvVirtioSnd *d);
-/* Backend thread: take up to `len` bytes of PCM; the rest of `buf` is silence. Returns bytes taken. */
+/* Output backend thread: take up to `len` bytes of PCM; the rest of `buf` is silence. Returns bytes taken. */
 uint32_t hv_virtio_snd_pull(HvVirtioSnd *d, void *buf, uint32_t len);
+/* Capture backend thread: push `len` bytes of recorded PCM into `rx_ring`. Returns bytes stored. */
+uint32_t hv_virtio_snd_push_rx(HvVirtioSnd *d, const void *buf, uint32_t len);
 
 #endif

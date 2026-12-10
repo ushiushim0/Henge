@@ -16,6 +16,12 @@
 #include <time.h>
 
 #include "timer.h"
+#ifdef __ANDROID__
+#include "android_host.h"
+int hv_android_ram_fd = -1;
+uint8_t *hv_android_ram_base;
+uint64_t hv_android_ram_size;
+#endif
 
 #define ROM_SIZE 0x00100000ull
 
@@ -167,6 +173,13 @@ static void gic_msi_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
    pages out of this process's footprint. It allows that once a debugger has
    been attached, which is how an iOS app gets to use JIT at all. Returns NULL
    if it is refused. In pieces, as one memory entry has a size limit. */
+#ifndef __APPLE__
+/* Android: no such ledger; guest RAM is anonymous memory (or HV_RAM_FILE). */
+static uint8_t *alloc_no_footprint(uint64_t size) {
+    (void)size;
+    return NULL;
+}
+#else
 extern kern_return_t mach_memory_entry_ownership(mach_port_t entry, task_t owner, int ledger_tag, int ledger_flags);
 
 static uint8_t *alloc_no_footprint(uint64_t size) {
@@ -193,6 +206,7 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
     fprintf(stderr, "hengevm: guest RAM (%llu MB) is outside the footprint\n", (unsigned long long)(size >> 20));
     return (uint8_t *)base;
 }
+#endif
 
 /* A mapped file's page is slow to touch the first time and as fast as any other
    afterwards, so a background thread gets there before the guest does. Adding
@@ -262,9 +276,17 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         if (free_of_footprint) b->ram = free_of_footprint;
     }
     if (b->ram == MAP_FAILED && ram_file && *ram_file) {
+#ifdef __ANDROID__
+        /* HV_RAM_FILE=memfd: a file in memory, so the GPU replayer (../pvg-vk) can map guest pages a
+           second time, contiguously, as pvg_metal.m does with vm_remap. */
+        int is_memfd = !strcmp(ram_file, "memfd");
+        int fd = is_memfd ? memfd_create("hengevm-ram", MFD_CLOEXEC) : open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
+#else
+        int is_memfd = 0;
         int fd = open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
+#endif
         if (fd >= 0) {
-            unlink(ram_file);
+            if (!is_memfd) unlink(ram_file);
             if (ftruncate(fd, (off_t)ram_size) == 0)
                 b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (b->ram != MAP_FAILED) b->ram_fd = fd; /* the balloon punches holes in it */
@@ -284,6 +306,9 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     }
     if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->ram == MAP_FAILED) return -1;
+#ifdef __ANDROID__
+    hv_android_ram_fd = b->ram_fd, hv_android_ram_base = b->ram, hv_android_ram_size = ram_size;
+#endif
     b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->rom == MAP_FAILED) return -1;
     /* QEMU maps the firmware as RAM, and so do we. */

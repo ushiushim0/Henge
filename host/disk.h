@@ -11,6 +11,7 @@ typedef struct HvDisk {
     uint64_t offset;
     uint64_t size;   /* bytes visible to the guest */
     int readonly;
+    struct HvDiskOverlay *ov; /* HV_DISK_OVERLAY=1: writes kept in memory, the image untouched */
 } HvDisk;
 
 int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly);

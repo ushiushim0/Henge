@@ -28,6 +28,9 @@ _hv_native_run:
     str x0, [x9]
     mov x10, sp
     str x10, [x9, #8]
+#ifdef __ANDROID__
+    str x18, [x9, #16]  // Android: x18 is the shadow call stack; the program sets it from the HvCpu
+#endif
     mov x28, x0
     br x1
 
@@ -36,6 +39,9 @@ _hv_native_return:
     add x9, x9, _hv_native_cpu@PAGEOFF
     ldr x10, [x9, #8]
     mov sp, x10
+#ifdef __ANDROID__
+    ldr x18, [x9, #16]
+#endif
     ldp d14, d15, [sp, #144]
     ldp d12, d13, [sp, #128]
     ldp d10, d11, [sp, #112]
@@ -53,3 +59,4 @@ _hv_native_return:
 _hv_native_cpu:
     .quad 0     // HvCpu *
     .quad 0     // host SP
+    .quad 0     // host x18 (Android)

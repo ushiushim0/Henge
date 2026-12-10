@@ -10,6 +10,7 @@
 #include <pthread/qos.h>
 #include <signal.h>
 #include <sys/ucontext.h>
+#include <errno.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -120,22 +121,33 @@ static int fail(char *err, size_t n, const char *msg) {
 /* A branch landing where no translation is (an illegal instruction, or a fault
    fetching one): say where, and which direct branches in translated code lead
    there, for a crash report cannot. */
+#ifdef __APPLE__
+#define UC_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
+#define UC_LR(uc) ((uc)->uc_mcontext->__ss.__lr)
+#define UC_SP(uc) ((uc)->uc_mcontext->__ss.__sp)
+#define UC_X(uc, i) ((uc)->uc_mcontext->__ss.__x[i])
+#else
+#define UC_PC(uc) ((uc)->uc_mcontext.pc)
+#define UC_LR(uc) ((uc)->uc_mcontext.regs[30])
+#define UC_SP(uc) ((uc)->uc_mcontext.sp)
+#define UC_X(uc, i) ((uc)->uc_mcontext.regs[i])
+#endif
 static struct sigaction prior_ill, prior_bus, prior_segv;
 static void on_ill(int sig, siginfo_t *info, void *ctx) {
     ucontext_t *uc = ctx;
-    uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
+    uint64_t pc = UC_PC(uc), rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
     uint64_t used = (uint64_t)m.jit.used * 4;
     int in_rx = pc >= rx && pc < rx + size;
     int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
     if (sig == SIGILL || in_rx || fetch) {
         fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, lr %llx, addr %p\n",
                 sig, (unsigned long long)pc, (unsigned long long)rx, (unsigned long long)size, (unsigned long long)used, (long long)(pc - rx),
-                (unsigned long long)m.stats.block_flushes, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
-        for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? '\n' : ' ');
+                (unsigned long long)m.stats.block_flushes, (unsigned long long)UC_LR(uc), info->si_addr);
+        for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)UC_X(uc, i), i % 6 == 5 ? '\n' : ' ');
         fprintf(stderr, "\n");
-        fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)uc->uc_mcontext->__ss.__sp, (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
+        fprintf(stderr, "sp=%llx ram %llx size %llx\n", (unsigned long long)UC_SP(uc), (unsigned long long)(uintptr_t)board.ram, (unsigned long long)board.ram_size);
         {
-            uint64_t x7 = uc->uc_mcontext->__ss.__x[7], x28 = uc->uc_mcontext->__ss.__x[28];
+            uint64_t x7 = UC_X(uc, 7), x28 = UC_X(uc, 28);
             if (x7 >= x28 && x7 < x28 + sizeof(HvCpu)) {
                 const uint64_t *ent = (const uint64_t *)(uintptr_t)(x7 + 0x500);
                 fprintf(stderr, "tlb entry at +%llx:", (unsigned long long)(x7 - x28));
@@ -155,7 +167,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
             fprintf(stderr, "\n");
         }
         { /* x15 after a chained exit's check: the literal it loaded. Which exits, and where do they go now? */
-            uint64_t x15 = uc->uc_mcontext->__ss.__x[15];
+            uint64_t x15 = UC_X(uc, 15);
             const uint32_t *w15 = (const uint32_t *)(uintptr_t)rx;
             uint64_t n15 = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
             int shown = 0;
@@ -231,14 +243,19 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     sigaction(SIGBUS, &ill, &prior_bus);
     sigaction(SIGSEGV, &ill, &prior_segv);
     signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
-    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
+    if (hv_disk_open(&disk, c->disk, 0, 0) != 0)
+        return fail(err, errlen, errno == EBUSY ? "The disk image is in use by another running machine." : "Cannot open the disk image.");
     if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
         return fail(err, errlen, "Cannot open the auxiliary storage.");
     size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
+    if (!c->jit_bytes && getenv("HV_JIT_MB")) jit = (size_t)atoi(getenv("HV_JIT_MB")) << 20; /* the app's env extra: an A/B of the region's size */
     int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
     if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
     m.log = c->log;
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
+    /* HV_STATS=SECONDS: the CPUs' stats line (main.c's --stats) every that many seconds, set after
+       the machine is made, which clears it. */
+    if (getenv("HV_STATS")) m.stats_interval = atoi(getenv("HV_STATS"));
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
@@ -371,8 +388,15 @@ static int left_user, left_click, left_sent; /* only the pointer queue touches t
 
 static dispatch_queue_t pointer_queue(void) {
     static dispatch_queue_t q;
+#ifdef __APPLE__
     static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("henge.pointer", DISPATCH_QUEUE_SERIAL); });
+#else
+    static pthread_mutex_t once = PTHREAD_MUTEX_INITIALIZER; /* android/compat/dispatch: no blocks */
+    pthread_mutex_lock(&once);
+    if (!q) q = dispatch_queue_create("henge.pointer", DISPATCH_QUEUE_SERIAL);
+    pthread_mutex_unlock(&once);
+#endif
     return q;
 }
 

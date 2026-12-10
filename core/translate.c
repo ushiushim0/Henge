@@ -2,6 +2,9 @@
 
 #include <string.h>
 #include <stdlib.h>
+#ifdef __ANDROID__
+#include <mach/mach_time.h> /* android/compat: the counter's scale */
+#endif
 
 #include "classify.h"
 #include "memop.h"
@@ -1449,7 +1452,14 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
 #define COMMPAGE_TIMEBASE_TYPE   0xfffffc090ull
 static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) {
     static int type = -1;
+#ifdef __ANDROID__
+    /* No commpage: mach_absolute_time is CNTVCT_EL0 scaled to 24 MHz (android/compat/mach/mach_time.h).
+       Type 4 reads CNTVCT and, when the host counter runs at 19.2 MHz, adds a quarter of it (x5/4 exactly);
+       any other frequency goes through the helper, which scales in C. */
+    if (type < 0) type = hv_android_cnt_mult == 1ull << 32 ? 4 : hv_android_cnt_mult == 5ull << 30 ? 5 : 0;
+#else
     if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
+#endif
     if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
     int rt = insn & 0x1f;
     if (rt == 31) return 1;
@@ -1461,11 +1471,20 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     uint32_t slow = e->nool - 1;
     int el0 = !(e->flags & HV_BLOCK_EL1);
     int r = is_stolen(rt) ? 15 : rt;
+#ifdef __ANDROID__
+    if (type >= 4) {
+        put(e, 0xd5033fdfu);                                             /* isb */
+        put(e, 0xd53be040u | (uint32_t)r);                               /* mrs r, cntvct_el0 */
+        if (type == 5) put(e, 0x8b400000u | 2u << 10 | (uint32_t)r << 16 | (uint32_t)r << 5 | (uint32_t)r); /* add r, r, r, lsr #2 */
+    } else
+#endif
+    {
     if (type == 1) put(e, 0xd5033fdfu);                                  /* isb; then CNTVCT_EL0 */
     put(e, (type == 1 ? 0xd53be040u : type == 2 ? 0xd53be0c0u : 0xd53cfac0u) | (uint32_t)r);
     put_lit(e, 6, COMMPAGE_TIMEBASE_OFFSET);
     put(e, LDR_X(6, 6, 0));
     put(e, ADD_LSL(r, r, 6, 0));
+    }
     if (r != rt) put(e, STR_X(r, 28, slot_of(rt)));
     if (el0) e->ool[slow].join = e->n;
     return 1;

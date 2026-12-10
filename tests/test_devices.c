@@ -585,14 +585,14 @@ int main(void) {
     check("msi base", (rd32(VMAPPLE_GIC_MSI + 8) >> 16) & 0x1fff, VMAPPLE_MSI_BASE);
     wr32(VMAPPLE_GIC_MSI + 0x40, VMAPPLE_MSI_BASE + 3);
     check("msi doorbell pends the INTID", board.gic->latch[VMAPPLE_MSI_BASE + 3], 1);
-    /* PL061: power button on pin 3, rising edge */
-    wr32(VMAPPLE_GPIO + 0x40c, 1u << 3); /* IEV: rising edge */
-    wr32(VMAPPLE_GPIO + 0x410, 1u << 3);
+    /* PL061: power button on pin 6 (as macOS arms it), rising edge */
+    wr32(VMAPPLE_GPIO + 0x40c, 1u << 6); /* IEV: rising edge */
+    wr32(VMAPPLE_GPIO + 0x410, 1u << 6);
     check("gpio PeriphID0", rd32(VMAPPLE_GPIO + 0xfe0), 0x61);
-    hv_pl061_set_input(board.gpio, 3, 1);
-    check("gpio pin 3 reads high", rd32(VMAPPLE_GPIO + (1u << 3 << 2)), 1u << 3);
+    hv_pl061_set_input(board.gpio, HV_PL061_POWER_PIN, 1);
+    check("gpio pin 6 reads high", rd32(VMAPPLE_GPIO + (1u << 6 << 2)), 1u << 6);
     check("gpio edge raises SPI 5", board.gic->level[32 + VMAPPLE_IRQ_GPIO], 1);
-    wr32(VMAPPLE_GPIO + 0x41c, 1u << 3);
+    wr32(VMAPPLE_GPIO + 0x41c, 1u << 6);
     check("gpio interrupt cleared", board.gic->level[32 + VMAPPLE_IRQ_GPIO], 0);
     test_guest_programs();
 

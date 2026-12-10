@@ -1,5 +1,6 @@
 #include "pl061.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 
 /* Register behaviour from QEMU's hw/gpio/pl061.c (Arm PrimeCell PL061). */
@@ -21,9 +22,7 @@ static void update(HvPl061 *g) {
     hv_gicv3_set_irq(g->gic, g->intid, (g->istate & g->im) != 0);
 }
 
-static uint64_t pl061_read(void *opaque, uint64_t off, unsigned size) {
-    (void)size;
-    HvPl061 *g = opaque;
+static uint64_t pl061_read_locked(HvPl061 *g, uint64_t off) {
     if (off < 0x400) return g->data & (off >> 2); /* address bits 9..2 mask the data */
     switch (off) {
     case 0x400: return g->dir;
@@ -40,9 +39,17 @@ static uint64_t pl061_read(void *opaque, uint64_t off, unsigned size) {
     }
 }
 
-static void pl061_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+static uint64_t pl061_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvPl061 *g = opaque;
+    pthread_mutex_lock(&g->mu);
+    uint64_t v = pl061_read_locked(g, off);
+    pthread_mutex_unlock(&g->mu);
+    if (g->log) fprintf(stderr, "hengevm: pl061: read +%#llx = %#llx\n", (unsigned long long)off, (unsigned long long)v);
+    return v;
+}
+
+static void pl061_write_locked(HvPl061 *g, uint64_t off, uint64_t v) {
     if (off < 0x400) {
         uint8_t mask = (uint8_t)((off >> 2) & g->dir);
         g->data = (uint8_t)((g->data & ~mask) | (v & mask));
@@ -62,16 +69,33 @@ static void pl061_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     update(g);
 }
 
+static void pl061_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+    (void)size;
+    HvPl061 *g = opaque;
+    if (g->log) fprintf(stderr, "hengevm: pl061: write +%#llx = %#llx\n", (unsigned long long)off, (unsigned long long)v);
+    pthread_mutex_lock(&g->mu);
+    pl061_write_locked(g, off, v);
+    pthread_mutex_unlock(&g->mu);
+}
+
 void hv_pl061_set_input(HvPl061 *g, int pin, int level) {
+    pthread_mutex_lock(&g->mu);
     if (level) g->input |= (uint8_t)(1u << pin);
     else g->input &= (uint8_t)~(1u << pin);
     update(g);
+    if (g->log)
+        fprintf(stderr, "hengevm: pl061: pin %d -> %d (dir %#x isense %#x ibe %#x iev %#x im %#x istate %#x afsel %#x)\n", pin, level,
+                g->dir, g->isense, g->ibe, g->iev, g->im, g->istate, g->afsel);
+    pthread_mutex_unlock(&g->mu);
 }
 
 HvPl061 *hv_pl061_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid) {
     HvPl061 *g = calloc(1, sizeof *g);
     g->gic = gic;
     g->intid = intid;
+    pthread_mutex_init(&g->mu, NULL);
+    const char *log = getenv("HV_GPIO_LOG");
+    g->log = log && *log && *log != '0';
     hv_machine_add_mmio(m, pa, 0x1000, g, pl061_read, pl061_write, "pl061");
     return g;
 }

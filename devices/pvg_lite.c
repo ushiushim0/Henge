@@ -41,6 +41,9 @@
 #include <string.h>
 
 #include "../core/machine.h"
+#ifdef __ANDROID__
+#include "android_host.h" /* HV_PVG_CAPTURE */
+#endif
 
 #define MAX_CHANNELS 16
 
@@ -51,9 +54,11 @@ struct HvPvgLite {
     int log;
     uint32_t regs[0x1000 / 4]; /* +1000.. */
     uint64_t io_regs[0x40 / 8];
-    uint32_t root_rp, status, chan_pending;
+    uint32_t root_rp, status, disp_status, chan_pending;
     int root_pending, iosfc_pending;
     uint64_t display_pa;
+    uint32_t display_seq;
+    os_unfair_lock display_lock;
     uint64_t swaps;
     /* The last stamp handed to the worker per channel, and who is being drained. */
     uint32_t submitted[MAX_CHANNELS];
@@ -65,6 +70,9 @@ struct HvPvgLite {
     int layer_set; /* an explicit NULL also overrides the renderer's Mac test layer */
     uint32_t task_root[512]; /* page of each task's root, by the id in commands */
     uint64_t task_objects[512], task_placement[512]; /* task offsets of its object lists */
+#ifdef __ANDROID__
+    uint32_t task_objects_len[512]; /* what op 0x44 says of each list's length (android/host/pvg_capture.c) */
+#endif
     uint8_t obj_seen[512][8192];
     int tally;
     uint64_t counts[6][256];
@@ -109,7 +117,7 @@ static void do_root(HvPvgLite *p) {
         if (p->log) fprintf(stderr, "hengevm: pvg-lite: root op %x len %x stamp %x\n", hdr[0], hdr[1], hdr[2]);
         if ((hdr[0] & 0xffff) == 0x38 && hdr[1] >= 28) {
             uint32_t *id = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 24) % ring);
-            if (id && page && *id >> 1 < 512) p->task_root[*id >> 1] = *page;
+            if (id && page && *id >> 1 < 512) __atomic_store_n(&p->task_root[*id >> 1], *page, __ATOMIC_RELEASE);
         }
         if ((hdr[0] & 0xffff) == 0x3a && hdr[1] >= 24) {
             uint32_t *count = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 20) % ring);
@@ -155,38 +163,83 @@ void hv_pvg_lite_set_mode(uint32_t width, uint32_t height) {
     display_h = height;
 }
 
-static void display_set_page(HvPvgLite *p, uint64_t pa) {
-    uint8_t *d = hv_phys_ptr(p->m, pa, 0x4000);
-    if (!d) return;
-    p->display_pa = pa;
+static uint32_t display_refresh_hz(void) {
+    const char *hz = getenv("HV_HZ");
+    return hz && atoi(hz) > 0 ? (uint32_t)atoi(hz) : 60;
+}
+
+static void display_write_mode(uint8_t *d, uint32_t w, uint32_t h, uint32_t mm_w, uint32_t mm_h) {
 #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
 #define PUTF(off, v) (*(float *)(d + (off)) = (v))
-    PUT32(0x00, 1);
-    uint32_t width_mm = 400, height_mm = 400 * display_h / display_w; /* the same pixel density at any shape */
-    if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
+    uint32_t width_mm = 400, height_mm = w ? 400 * h / w : 225; /* the same pixel density at any shape */
+    if (mm_w && mm_h) width_mm = mm_w, height_mm = mm_h;
     PUT32(0x14, height_mm << 16 | width_mm);
-    PUT32(0x18, 0x01000100);
-    PUT32(0x1c, 0x400);
-    PUT32(0x20, 3);
     PUTF(0x24, (float)width_mm);
     PUTF(0x28, (float)height_mm);
     PUT32(0x208, 1); /* one mode: */
-    PUT32(0x210, display_h << 16 | display_w);
-    {   /* m4 fork: 120 Hz on ProMotion (HV_HZ), so WindowServer animates at the panel's rate */
-        const char *hz = getenv("HV_HZ");
-        uint32_t r = hz && atoi(hz) > 0 ? (uint32_t)atoi(hz) : 60;
-        PUT32(0x214, r << 16);
-    }
+    PUT32(0x210, h << 16 | w);
+    PUT32(0x214, display_refresh_hz() << 16);
+#undef PUT32
+#undef PUTF
+}
+
+static void display_set_page(HvPvgLite *p, uint64_t pa) {
+    uint8_t *d = hv_phys_ptr(p->m, pa, 0x4000);
+    if (!d) return;
+    os_unfair_lock_lock(&p->display_lock);
+#define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
+#define PUTF(off, v) (*(float *)(d + (off)) = (v))
+    PUT32(0x00, 1);
+    PUT32(0x18, 0x01000100);
+    PUT32(0x1c, 0x400);
+    PUT32(0x20, 3);
+    display_write_mode(d, display_w, display_h, display_mm_w, display_mm_h);
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);
     PUTF(0xa38, 1.0f);
     d[0xa73] = 1;
-    PUT32(0x200, 1); /* the mode list's sequence number, which the guest acks */
+    p->display_seq = 1;
+    __atomic_store_n((uint32_t *)(d + 0x200), p->display_seq, __ATOMIC_RELEASE); /* mode list seq, which the guest acks */
     d[0xfa9] = 1;    /* ack pending */
     PUT32(0xfc0, 1); /* state: told the guest, waiting for the ack */
     __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE); /* mode change: read when the guest sets its mask */
+    __atomic_store_n(&p->display_pa, pa, __ATOMIC_RELEASE); /* after the page is filled in: the display thread reads it */
 #undef PUT32
 #undef PUTF
+    os_unfair_lock_unlock(&p->display_lock);
+}
+
+void hv_pvg_lite_resize(HvPvgLite *p, uint32_t width, uint32_t height, uint32_t width_mm, uint32_t height_mm) {
+    width &= ~63u; /* rows a multiple of 64 texels: Turnip's linear images take the screens in place */
+    height &= ~7u;
+    if (width < 320) width = 320;
+    if (height < 240) height = 240;
+    if (width > 4096) width = 4096;
+    if (height > 4096) height = 4096;
+    display_w = width;
+    display_h = height;
+    display_mm_w = width_mm;
+    display_mm_h = height_mm;
+    if (!p) return;
+    os_unfair_lock_lock(&p->display_lock);
+    uint64_t pa = __atomic_load_n(&p->display_pa, __ATOMIC_ACQUIRE);
+    uint8_t *d = pa ? hv_phys_ptr(p->m, pa, 0x4000) : NULL;
+    if (d) {
+        display_write_mode(d, width, height, width_mm, height_mm);
+        uint32_t seq = ++p->display_seq;
+        if (seq == 0) seq = ++p->display_seq;
+        __atomic_store_n((uint32_t *)(d + 0x200), seq, __ATOMIC_RELEASE);
+        d[0xfa9] = 1;
+        __atomic_store_n((uint32_t *)(d + 0xfc0), 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_or((uint32_t *)(d + 0x100), 4u, __ATOMIC_RELEASE); /* DISPLAY_ONLINE_EVENT_MASK */
+        __atomic_fetch_or(&p->disp_status, 1u, __ATOMIC_ACQ_REL); /* display 0 */
+        os_unfair_lock_unlock(&p->display_lock);
+        hv_gicv3_pend(p->gic, p->gfx_irq);
+        if (p->m->ncpus == 1) hv_machine_wake(p->m);
+        fprintf(stderr, "hengevm: pvg-lite: resize %ux%u (%ux%u mm) seq=%u\n", width, height, width_mm, height_mm, seq);
+        return;
+    }
+    os_unfair_lock_unlock(&p->display_lock);
 }
 
 static void display_ack(HvPvgLite *p, uint32_t seq) {
@@ -205,7 +258,7 @@ static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
     memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
     {   /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */
         static uint32_t last[6];
-        if (memcmp(last, args + 4, sizeof last)) {
+        if (p->log && memcmp(last, args + 4, sizeof last)) {
             memcpy(last, args + 4, sizeof last);
             uint64_t off = (uint64_t)args[5] << 32 | args[4], len = (uint64_t)args[7] << 32 | args[6];
             fprintf(stderr, "hvgamma: swap %llu port %u w1 %#x off %#llx len %#llx count %u sum %#x\n",
@@ -259,8 +312,9 @@ static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
    32-bit page numbers, so one level maps 64 MB. Returns a host pointer valid
    to the end of the guest's 16 KB page. */
 static uint8_t *task_ptr(HvPvgLite *p, uint32_t task, uint64_t off, uint32_t *avail) {
-    if (task >= 512 || !p->task_root[task]) return NULL;
-    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)p->task_root[task] << 14, 0x4000);
+    uint32_t troot = task < 512 ? __atomic_load_n(&p->task_root[task], __ATOMIC_ACQUIRE) : 0;
+    if (!troot) return NULL;
+    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)troot << 14, 0x4000);
     if (!root) return NULL;
     uint32_t page = root[0], depth = root[1];
     if (depth < 1 || depth > 3) return NULL;
@@ -294,8 +348,9 @@ int hv_pvg_lite_task_read(HvPvgLite *p, uint32_t task, uint64_t offset, void *to
 }
 
 uint32_t hv_pvg_lite_task_page(HvPvgLite *p, uint32_t task, uint64_t offset) {
-    if (task >= 512 || !p->task_root[task]) return 0;
-    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)p->task_root[task] << 14, 0x4000);
+    uint32_t troot = task < 512 ? __atomic_load_n(&p->task_root[task], __ATOMIC_ACQUIRE) : 0;
+    if (!troot) return 0;
+    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)troot << 14, 0x4000);
     if (!root) return 0;
     uint32_t page = root[0], depth = root[1];
     if (depth < 1 || depth > 3) return 0;
@@ -311,8 +366,9 @@ uint32_t hv_pvg_lite_task_page(HvPvgLite *p, uint32_t task, uint64_t offset) {
 /* n pages' numbers from a task page on, 0 for those not mapped: a table at a time, for it is asked often. */
 void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, uint32_t *out) {
     memset(out, 0, n * 4);
-    if (task >= 512 || !p->task_root[task]) return;
-    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)p->task_root[task] << 14, 0x4000);
+    uint32_t troot = task < 512 ? __atomic_load_n(&p->task_root[task], __ATOMIC_ACQUIRE) : 0;
+    if (!troot) return;
+    uint32_t *root = hv_phys_ptr(p->m, (uint64_t)troot << 14, 0x4000);
     if (!root) return;
     uint32_t top = root[0], depth = root[1];
     if (depth < 1 || depth > 3) return;
@@ -341,8 +397,14 @@ void *hv_pvg_lite_phys(HvPvgLite *p, uint64_t pa, uint64_t length) {
 }
 
 uint64_t hv_pvg_lite_task_objects(HvPvgLite *p, uint32_t task) {
-    return task < 512 ? p->task_objects[task] : 0;
+    return task < 512 ? __atomic_load_n(&p->task_objects[task], __ATOMIC_ACQUIRE) : 0;
 }
+
+#ifdef __ANDROID__
+uint32_t hv_pvg_lite_task_objects_len(HvPvgLite *p, uint32_t task) {
+    return task < 512 ? p->task_objects_len[task] : 0;
+}
+#endif
 
 /* A stamp Metal finished: the guest sees it and the next poll raises the interrupt. */
 void hv_pvg_lite_complete(HvPvgLite *p, uint32_t ch, uint32_t stamp) {
@@ -493,14 +555,17 @@ static void channel_command(HvPvgLite *p, const uint32_t *table, uint32_t size, 
     if (n > sizeof args) n = sizeof args;
     if (op == 0x38) {
         ring_read(p, table, size, rd + 12 + skip, args, 16);
-        if (args[0] >> 1 < 512) p->task_root[args[0] >> 1] = args[3];
+        if (args[0] >> 1 < 512) __atomic_store_n(&p->task_root[args[0] >> 1], args[3], __ATOMIC_RELEASE);
         return;
     }
     if (op == 0x44) {
         ring_read(p, table, size, rd + 12 + skip, args, 28);
         if (args[0] < 512) {
-            p->task_objects[args[0]] = (uint64_t)args[2] << 32 | args[1];
+            __atomic_store_n(&p->task_objects[args[0]], (uint64_t)args[2] << 32 | args[1], __ATOMIC_RELEASE);
             p->task_placement[args[0]] = (uint64_t)args[4] << 32 | args[3];
+#ifdef __ANDROID__
+            p->task_objects_len[args[0]] = args[5];
+#endif
             if (p->tally) fprintf(stderr, "pvgobj list task %u objects %llx len %x placement %llx len %x\n", args[0], (unsigned long long)p->task_objects[args[0]], args[5], (unsigned long long)p->task_placement[args[0]], args[6]);
         }
         return;
@@ -525,7 +590,8 @@ const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) {
 }
 
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
-    return p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
+    uint64_t pa = __atomic_load_n(&p->display_pa, __ATOMIC_ACQUIRE);
+    return pa ? hv_phys_ptr(p->m, pa, 0x4000) : NULL;
 }
 
 void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
@@ -534,7 +600,11 @@ void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
     const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
     if (op == 1 && n >= 8) display_set_page(p, (uint64_t)args[1] << 14);
     else if (op == 2 && n >= 8) display_ack(p, args[1]);
-    else if (op == 8 && n >= 16) display_swap(p, (uint64_t)args[3] << 32 | args[2], args);
+    else if (op == 8 && n >= 16) {
+        uint32_t a[10] = {0}; /* display_swap reads ten words; a shorter command reads zeros */
+        memcpy(a, args, n < sizeof a ? n : sizeof a);
+        display_swap(p, (uint64_t)a[3] << 32 | a[2], a);
+    }
 }
 
 static void do_channel(HvPvgLite *p, uint32_t ch) {
@@ -573,14 +643,16 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
                 fprintf(stderr, "trace: dev ch %u op %x len %u stamp %x sub %x args %x %x %x %x %x %x %x %x\n", ch, hdr[0], hdr[1], hdr[2], p->submitted[ch], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
             }
         }
-        os_unfair_lock_lock(&p->layer_lock);
         if (!p->metal_tried) {
+            /* the GPU's set-up takes a while: done outside layer_lock, which the UI thread takes
+               to hand over its surface (only this channel's CPU, under the device lock, gets here) */
             p->metal_tried = 1;
             HvPvgMetal *metal = getenv("HV_PVG_NO_METAL") ? NULL : hv_pvg_metal_create(p);
+            os_unfair_lock_lock(&p->layer_lock);
             if (metal && p->layer_set) hv_pvg_metal_set_layer(metal, (void *)p->layer);
             atomic_store_explicit(&p->metal, metal, memory_order_release);
+            os_unfair_lock_unlock(&p->layer_lock);
         }
-        os_unfair_lock_unlock(&p->layer_lock);
         int blocked = 0;
         for (uint32_t k = 0; p->metal && k < hdr[0] >> 16 && !blocked; k++) {
             /* {channel, stamp}, as many as bits 31..16 say: this waits for that channel's
@@ -616,6 +688,16 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
             ring_read(p, table, size, rd, copy, hdr[1]);
             hv_pvg_metal_submit(p->metal, p, ch, copy, hdr[1]);
         } else {
+#ifdef __ANDROID__
+            if (hv_pvg_capture_enabled()) { /* no replayer: keep what it would have been given */
+                uint32_t *copy = malloc(hdr[1]);
+                if (copy) {
+                    ring_read(p, table, size, rd, copy, hdr[1]);
+                    hv_pvg_capture_command(p, ch, copy, hdr[1]);
+                    free(copy);
+                }
+            }
+#endif
             last = hdr[2], any = 1;
         }
         rd += hdr[1];
@@ -679,6 +761,9 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
         do_root(p); /* the driver spins on this waiting for ring space */
         v = p->root_rp;
         break;
+    case 0x1014:
+        v = __atomic_exchange_n(&p->disp_status, 0, __ATOMIC_ACQ_REL);
+        break;
     case 0x1018:
         v = __atomic_exchange_n(&p->status, 0, __ATOMIC_ACQ_REL);
         break;
@@ -694,6 +779,14 @@ static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
 static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    if (off == 0x1014) {
+        __atomic_fetch_and(&p->disp_status, ~(uint32_t)v, __ATOMIC_ACQ_REL);
+        return;
+    }
+    if (off == 0x1018) {
+        __atomic_fetch_and(&p->status, ~(uint32_t)v, __ATOMIC_ACQ_REL);
+        return;
+    }
     if (off >= 0x1000 && off < 0x2000) p->regs[(off - 0x1000) / 4] = (uint32_t)v;
     /* Doorbells are answered here, on the CPU that rang: no waiting for CPU 0 to come by. */
     if (off == 0x1008) {
@@ -701,6 +794,13 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         hv_gicv3_pend(p->gic, p->gfx_irq);
     } else if (off == 0x1020 && v < MAX_CHANNELS) {
         do_channel(p, (uint32_t)v);
+        /* a channel waiting for this one's work (a swap for its drawing) goes now, not at CPU 0's next tick */
+        uint32_t chans = p->chan_pending & ~(1u << v);
+        if (chans) {
+            p->chan_pending &= ~chans;
+            for (uint32_t ch = 1; ch < MAX_CHANNELS; ch++)
+                if (chans & (1u << ch)) do_channel(p, ch);
+        }
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     } else if (p->log && off != 0x1020) {
         fprintf(stderr, "hengevm: pvg-lite: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
@@ -725,6 +825,7 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
+    p->display_lock = OS_UNFAIR_LOCK_INIT;
     atomic_init(&p->metal, NULL);
     p->m = m;
     p->gic = gic;

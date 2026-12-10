@@ -166,7 +166,8 @@ static void ijc_clear(HvCpu *cpu, int kernel) {
     if (!cpu->pc_state) return;
     memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
     for (int t = kernel; t < HV_IJC_TABLES; t += 2)
-        memset(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
+        if (cpu->pc_state->ijc_tables_used >> t & 1) /* one never filled is all zero still: not touched (8 MB each) */
+            memset(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
 }
 
 /* ASIDs live in TTBR0 unless TCR.A1 puts them in TTBR1; then every process looks alike to us. */
@@ -432,6 +433,8 @@ static void ijc_clear_page(HvCpu *cpu, uint64_t page, int kernel, uint64_t salt,
     if (local && hk == key) h->key = 0, h->bits = 0;
 }
 
+static void ijc_clear_user_page_all(HvCpu *cpu, uint64_t page);
+
 /* The page may hold cached branch targets even if its TLB entry is gone: forget
    them, if the filters say it has any. */
 /* remote: another CPU doing it (hv_tlbi_drop_remote_va): returns 0 instead of
@@ -469,7 +472,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
             m->stats.reset_why[kernel ? 3 : 2]++;
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
-            else if (asid < 0) m->stats.reset_why[5]++, hv_ijc_reset(cpu, 0); /* every address space: their slots differ, so start the user half over */
+            else if (asid < 0) ijc_clear_user_page_all(cpu, page); /* every address space: each live id's targets in the page */
             else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
         }
     }
@@ -506,45 +509,31 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
     }
 }
 
-/* A TLBI by range too big to do page by page in the TLB (which then drops its
-   user half): forget cached branch targets only in the range's code pages. */
-void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
+/* One process id's cached targets in [va, va + len): page by page, but only in the range's 32 MB chunks that hold
+   cached targets (a big unmapping, a heap or a file, mostly holds none). Past *budget such pages scanning costs more
+   than the cold start: 0, with nothing done; else 1, the pages taken from *budget. */
+static int ijc_clear_range_cid(HvCpu *cpu, uint32_t cid, uint64_t va, uint64_t len, uint64_t *budget) {
     HvMachine *m = cpu->m;
-    if (!m) return;
-    if (asid < 0) { /* every address space */
-        m->stats.reset_why[5]++;
-        hv_ijc_reset(cpu, 0);
-        return;
-    }
-    if (asid == current_asid(cpu) || current_asid(cpu) < 0) ret_new(cpu, 0);
-    uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
-    uint32_t cid = (uint32_t)(salt >> 48);
-    if (!cid) return; /* nothing cached for it */
+    uint64_t salt = (uint64_t)cid << 48;
     uint64_t first = va >> HV_TLB_PAGE_BITS, last = (va + len - 1) >> HV_TLB_PAGE_BITS;
+    uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25, n = 0;
     {   /* nothing cached in the chunks the range covers: nothing to drop */
-        uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25;
         int any = c1 - c0 >= 255;
         for (uint64_t c = c0; !any && c <= c1; c++)
             any = cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1;
         if (!any) {
             if (m->stats_interval) m->stats.range_spared++;
-            return;
+            return 1;
         }
     }
-    /* Page by page, but only in the range's 32 MB chunks that hold cached targets (a big unmapping, a heap or a
-       file, mostly holds none); past 4096 such pages, scanning costs more than the cold start: drop the address space. */
-    uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25, n = 0;
     int wide = c1 - c0 >= 255; /* the chunk bits wrap at 8 GB */
-    for (uint64_t c = c0; !wide && c <= c1 && n < 4096; c++)
+    for (uint64_t c = c0; !wide && c <= c1 && n < *budget; c++)
         if (cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1) {
             uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
             n += b - a + 1;
         }
-    if (wide || n >= 4096) {
-        if (m->stats_interval) m->stats.ijc_reset_kind[3]++;
-        hv_ijc_drop_asid(cpu, (uint16_t)asid);
-        return;
-    }
+    if (wide || n >= *budget) return 0;
+    *budget -= n;
     for (uint64_t c = c0; c <= c1; c++) {
         if (!(cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
         uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
@@ -553,6 +542,44 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
                 m->stats.reset_why[2]++;
                 ijc_clear_page(cpu, p << HV_TLB_PAGE_BITS, 0, salt, 1);
             }
+    }
+    return 1;
+}
+
+/* A TLBI by range too big to do page by page in the TLB (which then drops its
+   user half): forget cached branch targets only in the range's code pages. */
+void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
+    HvMachine *m = cpu->m;
+    if (!m) return;
+    uint64_t budget = 4096;
+    if (asid < 0) {
+        /* Every address space: each live process id's targets in the range, 4096 pages of them at most in all. This
+           used to start the whole user half over (on the phone after a login several times a second, every process
+           then refilling its targets); the half still starts over past the budget, or when the ids given out are
+           not all known. */
+        ret_new(cpu, 0);
+        if (current_asid(cpu) < 0) {
+            uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+            if (!cid || ijc_clear_range_cid(cpu, cid, va, len, &budget)) return;
+        } else if (cpu->nasid_log <= HV_ASID_LOG) {
+            uint32_t k = 0;
+            for (; k < cpu->nasid_log; k++) {
+                uint32_t cid = cpu->asid_cid[cpu->asid_log[k]];
+                if (cid && !ijc_clear_range_cid(cpu, cid, va, len, &budget)) break;
+            }
+            if (k == cpu->nasid_log) return;
+        }
+        m->stats.reset_why[5]++;
+        hv_ijc_reset(cpu, 0);
+        return;
+    }
+    if (asid == current_asid(cpu) || current_asid(cpu) < 0) ret_new(cpu, 0);
+    uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
+    uint32_t cid = (uint32_t)(salt >> 48);
+    if (!cid) return; /* nothing cached for it */
+    if (!ijc_clear_range_cid(cpu, cid, va, len, &budget)) {
+        if (m->stats_interval) m->stats.ijc_reset_kind[3]++;
+        hv_ijc_drop_asid(cpu, (uint16_t)asid);
     }
 }
 
@@ -964,6 +991,14 @@ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
         ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], 1);
         return;
     }
+    ijc_clear_user_page_all(cpu, page);
+}
+
+/* A user VA page's cached targets under every live process id that cached any in it (the CPU's own thread). For a
+   code change and for a TLBI by VA of every address space: the latter used to start the whole user half over (on the
+   phone after a login ~5 times a second, mostly through ijc_pages' 1 GB aliasing; every process then refilled its
+   targets, 150-370K light fills a second into dead ids). */
+static void ijc_clear_user_page_all(HvCpu *cpu, uint64_t page) {
     if (current_asid(cpu) < 0) {
         ijc_clear_page(cpu, page, 0, cpu->ijc_salt[0], 1);
         return;

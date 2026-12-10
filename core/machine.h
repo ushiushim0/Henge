@@ -25,6 +25,9 @@ typedef struct HvRam {
        0 none, ~0 more than one. So a code change drops just those cached targets (hv_invalidate_code). */
     uint64_t *ijc_va;
     size_t npages;
+    /* Per page: the chained exits from other pages into it (index + 1 of the first, linked by HvMachine.xnext; 0
+       none), so invalidating its code unchains just those, not a scan of every cross-page chain. */
+    uint32_t *xhead;
 } HvRam;
 
 typedef struct HvMmio {
@@ -249,9 +252,10 @@ typedef struct HvMachine {
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. xchained lists them. */
+       (| 1) so that invalidating its code can unchain it. Each target page's HvRam.xhead lists them, linked by xnext
+       (index + 1, 0 at the end); slot indices are never reused before a full flush, which empties the lists. */
     uint64_t *slot_xa, *slot_xpa;
-    uint32_t *xchained, nxchained;
+    uint32_t *xnext, nxchained;
     uint32_t nslots;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */

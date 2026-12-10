@@ -1,0 +1,3 @@
+libslirp 4.9.1 (https://gitlab.freedesktop.org/slirp/libslirp, tag v4.9.1): its src/ as released,
+BSD-3-Clause (COPYRIGHT). libslirp-version.h is made from its .in (meson's configure_file).
+android/Makefile builds it with android/third_party/glib-shim in place of GLib.
