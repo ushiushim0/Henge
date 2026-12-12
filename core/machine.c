@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dispatch.h"
 #include "mmu.h"
 #include "sysreg.h"
 
@@ -19,7 +20,7 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -30,6 +31,11 @@ static void knobs_init(void) {
     if (!getenv("HV_SWITCH_FLUSH")) hv_knob[HV_K_SWITCHFLUSH] = 2;
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
+    /* On unless HV_SHARE=0: dyld and programs translated once for every process (Fold7 2026-12-12: 200 spawns 4.8-5.9 s
+       -> 3.2-3.3 s, user retranslations 5-10K/s -> 100-300/s). */
+    if (!getenv("HV_SHARE")) hv_knob[HV_K_SHARE] = 1;
+    if (!getenv("HV_KEEP")) hv_knob[HV_K_KEEP] = 15; /* the kernel's code: 60-90 MB after a login (see hv_keep_layout) */
+    if (!getenv("HV_SEGS")) hv_knob[HV_K_SEGS] = 8;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -44,6 +50,9 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
 }
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes) {
+    /* The knobs on this path too: Android (host/vm.c with no jit_rx) comes here, and without it its HV_* settings
+       were ignored and HV_SWITCH_FLUSH's default (2) was off. */
+    knobs_init();
     memset(m, 0, sizeof *m);
     if (hv_jit_region_open(&m->jit, jit_bytes) != 0) return -1;
     return init_rest(m);
@@ -122,6 +131,7 @@ static int init_rest(HvMachine *m) {
         pthread_cond_init(&p->wake_cv, NULL);
         pthread_mutex_init(&p->req_mu, NULL);
     }
+    hv_keep_layout(m); /* HV_KEEP: the keep area at the region's top */
     return 0;
 }
 
@@ -332,6 +342,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
         free(m->ram[i].xhead);
+        free(m->ram[i].cva);
     }
     free(m->blocks);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
@@ -365,7 +376,8 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
-    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead ? 0 : -1;
+    r->cva = calloc(pages, sizeof *r->cva);
+    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead && r->cva ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,

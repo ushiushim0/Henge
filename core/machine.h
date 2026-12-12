@@ -28,6 +28,9 @@ typedef struct HvRam {
     /* Per page: the chained exits from other pages into it (index + 1 of the first, linked by HvMachine.xnext; 0
        none), so invalidating its code unchains just those, not a scan of every cross-page chain. */
     uint32_t *xhead;
+    /* Per page: HV_SHARE's canonical VA page, the VA page its user code was first translated at (0: none yet). Every
+       process's copy of the page (dyld, a program, slid elsewhere by ASLR) uses the blocks translated at that VA. */
+    uint64_t *cva;
 } HvRam;
 
 typedef struct HvMmio {
@@ -50,6 +53,9 @@ typedef struct HvBlock {
     uint32_t *code;
     struct HvBlock *next;
     uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    uint32_t shared;     /* HV_SHARE: va is the page's canonical VA; the code adds cpu->vdelta to the VAs it makes */
+    uint32_t *ventry;    /* shared: the entry that sets cpu->vdelta from the tag in host x15 (branch-cache hits) */
+    uint32_t keep;       /* in the keep area: no segment flush drops it (hv_flush_segment) */
 } HvBlock;
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
@@ -69,6 +75,7 @@ typedef struct HvBlock {
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
+    uint64_t flush_segment, kept;              /* segments emptied, and keep blocks translated */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;
     uint64_t kick_src[5];     /* exit_req set by: a request (TLBI), hv_cpu_wake, kick_all, hv_machine_wake, the CPU itself */        /* of them, exits to another page (TLB-checked) */
@@ -119,7 +126,7 @@ typedef struct HvStats {
     uint32_t nelchg;
     uint64_t nrecent;
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
-    uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
+    uint64_t retrans_va, retrans_vapa, retrans_pa, retrans_pa_at[3]; /* translations of a VA (VA+PA, PA+flags) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
@@ -257,6 +264,20 @@ typedef struct HvMachine {
     uint64_t *slot_xa, *slot_xpa;
     uint32_t *xnext, nxchained;
     uint32_t nslots;
+    /* The JIT region: HV_SEGS segments filled in turn, then the keep area (the top HV_KEEP percent), for the
+       kernel's code. When the segment being filled is full the next one is emptied and filled (hv_flush_segment),
+       so only the oldest code goes, an HV_SEGS-th of it, and code still in use is soon translated again into the
+       newest. When the keep area fills, everything goes (hv_flush_blocks). Each segment's blocks take their chain
+       slots from that segment's range of the slot arrays (seg_slots each), the keep area's from the rest, so a
+       segment's slots start over with it. In instructions. */
+#define HV_MAX_SEGS 64
+    uint32_t nseg, seg_cur, seg_slots;
+    size_t seg_words, seg_used;
+    uint64_t seg_filled;     /* bit per segment: holds code from before (emptying it has work to do) */
+    uint32_t seg_nslots[HV_MAX_SEGS];
+    size_t keep_base, keep_end, keep_used;
+    uint32_t keep_gen;       /* full flushes, as threads' keep chunks see them */
+    uint32_t nkslots;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
@@ -310,9 +331,36 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_PERFMAP, HV_K_SHARE, HV_K_KEEP, HV_K_SEGS, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
+
+/* HV_SHARE: user code outside the shared region (dyld, programs: ASLR slides them in every process) is translated once
+   per physical page, at the page's canonical VA. The VA a block of this code is keyed and translated at, for code at
+   va in page pg of ram (va itself for anything else). */
+static inline int hv_share_candidate(uint64_t va, uint32_t flags) {
+    return hv_knob[HV_K_SHARE] && !(flags & HV_BLOCK_EL1) && va < (1ull << 48) && (va < 0x180000000ull || va >= 0x400000000ull);
+}
+/* ...and of these, code whose page is mapped whole (its VA and PA agree below 16 KB), so a process's copy is the
+   canonical one slid by a multiple of 16 KB. */
+static inline int hv_share_ok(const HvRam *ram, uint64_t va, uint64_t pa, uint32_t flags) {
+    return hv_share_candidate(va, flags) && ram->cva && !((va ^ pa) & ((1ull << HV_TLB_PAGE_BITS) - 1));
+}
+static inline uint64_t hv_share_va(HvRam *ram, uint64_t pg, uint64_t va, uint64_t pa, uint32_t flags) {
+    if (!hv_share_ok(ram, va, pa, flags)) return va;
+    const uint64_t mask = (1ull << HV_TLB_PAGE_BITS) - 1;
+    uint64_t c = __atomic_load_n(&ram->cva[pg], __ATOMIC_ACQUIRE);
+    if (!c) {
+        uint64_t want = (va & ~mask) | 1; /* | 1: VA page 0 is a canonical page too */
+        if (__atomic_compare_exchange_n(&ram->cva[pg], &c, want, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) c = want;
+    }
+    return (c & ~mask) | (va & mask);
+}
 int hv_knob_set(HvMachine *m, const char *name, int value);
+/* HV_PERFMAP=1 (profiling): each block placed is noted in <hv_perfmap_dir>/perfmap.txt, "hot words cold words va flags
+   jit_gen" in hex, so a profile's samples in the JIT region can be put down to guest code (tools: perfmap.py). */
+extern const char *hv_perfmap_dir;
+/* HV_PERFMAP=2: also the guest instructions of each block, once per VA ("I va words..."). */
+void hv_perfmap_insns(uint64_t va, const uint32_t *code, uint32_t n);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
 extern uint32_t *hv_smc_counts;
 extern uint64_t *hv_smc_last;

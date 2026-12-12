@@ -901,37 +901,37 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
 }
 
-/* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in
-   the half its flags say: kernel blocks, kernel VAs). */
-void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
+/* Put block b in this CPU's indirect-branch cache under va, where it runs (b->va but for a shared block; va must be
+   in the half its flags say: kernel blocks, kernel VAs). */
+void hv_ijc_fill(HvCpu *cpu, HvBlock *b, uint64_t va) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = b->flags & HV_BLOCK_EL1;
     uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-    uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+    uint64_t tag = va ^ cpu->ijc_salt[kernel];
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
     if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
     ent[0] = tag;
-    ent[1] = (uint64_t)(uintptr_t)b->code;
+    ent[1] = (uint64_t)(uintptr_t)(b->ventry ? b->ventry : b->code); /* a shared block's sets its slide from the tag */
     pcs->ijc_tables_used |= 1u << (b->flags & (HV_IJC_TABLES - 1));
     {   /* the page's hint: which piece has a target now */
-        uint64_t key = ((b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel]) | 1, bit = 1ull << ((b->va >> 8) & 63);
+        uint64_t key = ((va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel]) | 1, bit = 1ull << ((va >> 8) & 63);
         __typeof__(pcs->ijc_hint[0][0]) *h = &pcs->ijc_hint[kernel][hint_slot(key)];
         if (h->key == key) h->bits |= bit;
         else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
         else if (h->key != ~0ull) h->bits = ~0ull, __atomic_store_n(&h->key, ~0ull, __ATOMIC_RELEASE);
     }
     /* The filters below are per page: the next fill is mostly in the same one. */
-    uint64_t pkey = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1;
+    uint64_t pkey = (va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1;
     if (pcs->last_fill[kernel] == pkey) return;
     if (!kernel) {
-        hv_ucode_add(cpu, b->va);
-        uint32_t h = (uint32_t)(b->va >> HV_TLB_PAGE_BITS) & 0xffff;
+        hv_ucode_add(cpu, va);
+        uint32_t h = (uint32_t)(va >> HV_TLB_PAGE_BITS) & 0xffff;
         pcs->ijc_pages[0][h >> 6] |= 1ull << (h & 63);
-        uint32_t ch = (uint32_t)(b->va >> 25) & 255, cid = (uint32_t)(cpu->ijc_salt[0] >> 48); /* the id after any reset in ucode_add */
+        uint32_t ch = (uint32_t)(va >> 25) & 255, cid = (uint32_t)(cpu->ijc_salt[0] >> 48); /* the id after any reset in ucode_add */
         pcs->cid_chunks[cid][ch >> 6] |= 1ull << (ch & 63);
     }
-    uint32_t k = hv_ijc_key(b->va, cpu->ijc_salt[kernel]);
+    uint32_t k = hv_ijc_key(va, cpu->ijc_salt[kernel]);
     if (!(pcs->ijc_keyed[k >> 6] >> (k & 63) & 1)) {
         pcs->ijc_keyed[k >> 6] |= 1ull << (k & 63);
         if (++pcs->ijc_keyed_count > (1u << 17)) { /* an eighth full: start the cache and the filter over */
@@ -940,9 +940,10 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
             hv_ijc_reset(cpu, 1);
             memset(pcs->ijc_keyed, 0, sizeof pcs->ijc_keyed);
             pcs->ijc_keyed_count = 0;
+            return; /* the entry went with the old salt; last_fill stays clear, so the next fill registers its page */
         }
     }
-    pcs->last_fill[kernel] = (b->va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1; /* the salt after any reset above */
+    pcs->last_fill[kernel] = (va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel] ^ 1; /* the salt after any reset above */
 }
 
 /* An indirect-branch cache miss in translated code, before the dispatcher: if
@@ -953,10 +954,10 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
    fill that would reset the cache's filters goes to the dispatcher instead.
    flags: the block flags the branch was translated under (the target's too). */
 /* Does this CPU's TLB (the table for flags) map b's page where b came from? */
-static int tlb_maps_block(HvCpu *cpu, const HvBlock *b) {
+static int tlb_maps_block(HvCpu *cpu, const HvBlock *b, uint64_t va) {
     int table = !(b->flags & HV_BLOCK_EL1) ? 0 : (b->flags & HV_BLOCK_PAN) ? 2 : 1;
-    const HvTlbEntry *e = hv_tlb_ent(cpu, (b->va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
-    uint64_t page_va = b->va & ~(uint64_t)PAGE_MASK, page_pa = b->pa & ~(uint64_t)PAGE_MASK;
+    const HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+    uint64_t page_va = va & ~(uint64_t)PAGE_MASK, page_pa = b->pa & ~(uint64_t)PAGE_MASK;
     return __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED) == hv_exec_key(page_va, e->addend) &&
            (uint64_t)e->addend == (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa)) - page_va;
 }
@@ -968,10 +969,10 @@ static int tlb_maps_block(HvCpu *cpu, const HvBlock *b) {
    hv_invalidate_code), then check b is still current. Both read-modify-writes and the load are sequentially
    consistent, against the generation bump and the note's exchange there: either the change sees this note, or this
    sees the new generation and caches nothing. */
-static int ijc_note_page(const HvBlock *b) {
+static int ijc_note_page(const HvBlock *b, uint64_t va) {
     HvRam *r = b->ram;
     if (!r || !r->ijc_va) return 1;
-    uint64_t pg = (b->pa - r->pa) >> HV_TLB_PAGE_BITS, v = (b->va & ~(uint64_t)PAGE_MASK) | 2;
+    uint64_t pg = (b->pa - r->pa) >> HV_TLB_PAGE_BITS, v = (va & ~(uint64_t)PAGE_MASK) | 2;
     uint64_t *slot = &r->ijc_va[pg];
     uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
     /* Noted already (v, or ~0): what this read saw is what the next change's exchange sees first, so that change
@@ -1014,16 +1015,16 @@ static void ijc_clear_user_page_all(HvCpu *cpu, uint64_t page) {
     }
 }
 
-int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
+int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b, uint64_t va) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) {
-        hv_ijc_fill(cpu, b);
+        hv_ijc_fill(cpu, b, va);
         return 1;
     }
-    if (!ijc_note_page(b)) return 0;
+    if (!ijc_note_page(b, va)) return 0;
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_SEQ_CST);
-    int ok = tlb_maps_block(cpu, b);
-    if (ok) hv_ijc_fill(cpu, b);
+    int ok = tlb_maps_block(cpu, b, va);
+    if (ok) hv_ijc_fill(cpu, b, va);
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_RELEASE);
     return ok;
 }
@@ -1061,19 +1062,21 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) ram = &m->ram[i];
     if (!ram) return 0;
     uint64_t pa = ram->pa + (uint64_t)(host - ram->host);
-    uint32_t gen = __atomic_load_n(&ram->page_gen[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_ACQUIRE);
+    uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     /* This CPU's small cache in front of the block hash first (as the dispatcher's lookup). */
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     HvBlock *b = pcs->jc[j].va == va ? pcs->jc[j].b : NULL;
     if (!(b && b->pa == pa && b->flags == flags && b->gen == gen)) {
-        b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
+        uint64_t kva = hv_share_va(ram, pg, va, pa, flags); /* HV_SHARE: a shared block is keyed by its canonical VA */
+        b = hv_block_find(m, hv_block_hash(kva, pa, flags), kva, pa, flags, gen);
         if (!b) FAIL(3);
 #undef FAIL
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
         uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-        uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+        uint64_t tag = va ^ cpu->ijc_salt[kernel];
         uint64_t old = t[(size_t)hv_ijc_index(tag) * 2];
         int k = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
         if (k == 1) {
@@ -1085,7 +1088,8 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         if (!kernel) m->stats.light_region[(va - 0x180000000ull) < 0x100000000ull ? 0 : 1]++;
     }
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */
-    if (!hv_ijc_fill_checked(cpu, b)) return 0;
+    if (!hv_ijc_fill_checked(cpu, b, va)) return 0;
+    if (b->shared) cpu->vdelta = (int64_t)(va - b->va); /* what its cached entry does from the tag */
     return b->code;
 }
 

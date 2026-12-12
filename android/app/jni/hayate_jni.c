@@ -172,6 +172,7 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
         if (slash) *slash = 0;
     }
     char path[1200];
+    hv_perfmap_dir = strdup(files_dir);
     snprintf(path, sizeof path, "%s/hayate-err.log", files_dir);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
@@ -298,6 +299,18 @@ JNIEXPORT void JNICALL Java_dev_hayate_android_Native_setEnv(JNIEnv *env, jclass
         setenv(w, eq + 1, 1);
         LOG("env %s=%s", w, eq + 1);
     }
+}
+
+/* An engine knob changed while the Mac runs (hv_knob_set: every CPU flushes its translations). */
+JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_knob(JNIEnv *env, jclass cls, jstring jname, jint value) {
+    (void)cls;
+    const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
+    int r = name ? hv_knob_set(hv_vm_machine(), name, value) : 0;
+    if (name) {
+        fprintf(stderr, "hayate: knob %s=%d %s\n", name, (int)value, r ? "set" : "unknown");
+        (*env)->ReleaseStringUTFChars(env, jname, name);
+    }
+    return r;
 }
 
 /* The app's surface, or null when it goes away; once this returns the engine no longer draws to the old one. */

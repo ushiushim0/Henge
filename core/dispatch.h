@@ -12,6 +12,8 @@ int hv_run_one(HvCpu *cpu);
 
 /* Drops every translated block (the JIT region is reused from the start). */
 void hv_flush_blocks(HvMachine *m);
+void hv_flush_segment(HvMachine *m); /* empty the next segment and fill it (HV_SEGS) */
+void hv_keep_layout(HvMachine *m);
 
 void hv_enter(HvCpu *cpu, void *block);
 /* While hv_run runs, the host FPCR/FPSR hold the guest's; these move them in and out. */

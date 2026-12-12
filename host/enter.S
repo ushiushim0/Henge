@@ -32,6 +32,7 @@
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
+#define CPU_VDELTA 0x518
 #define IJC_BITS 18
 
     .text
@@ -286,7 +287,11 @@ _hv_chain_thunk:
 2:  str x6, [x28, #CPU_LAST_STUB]
 1:  stp x0, x1, [x28]
     ldr x0, [x7, #8]
-    str x0, [x28, #CPU_PC]
+    tbz x0, #0, 4f                // HV_SHARE: a shared block's target, canonical + 1
+    sub x0, x0, #1
+    ldr x1, [x28, #CPU_VDELTA]
+    add x0, x0, x1                // where it is in this process
+4:  str x0, [x28, #CPU_PC]
     ldr x1, [x28, #CPU_EXIT]
     br x1
 
@@ -348,13 +353,17 @@ _hv_xjump_thunk:
     ldr w6, [x28, #CPU_EXIT_REQ]
     cbnz w6, 3f
 2:  str x7, [x28, #CPU_REFILL_RET]
-    and x6, x15, #1
+    ldr x7, [x7, #8]
+    tbz x7, #0, 5f                // HV_SHARE: a shared block's target, canonical + 1
+    ldr x6, [x28, #CPU_VDELTA]
+    add x7, x7, x6
+    sub x7, x7, #1                // where it is in this process
+5:  and x6, x15, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
     and x15, x15, #15
     add x15, x28, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
-    ldr x7, [x7, #8]
     eor x7, x7, x6                // the tag
     eor x6, x7, x7, lsr #16
     eor x6, x6, x7, lsr #46
@@ -364,11 +373,13 @@ _hv_xjump_thunk:
     eor x15, x15, x7
     cbnz x15, 6f
     ldr x6, [x6, #8]
+    mov x15, x7                   // the tag, as the blocks' own lookups leave it (a shared block's entry reads it)
     br x6
 6:  ldr x15, [x6, #16]
     eor x15, x15, x7
     cbnz x15, 1f
     ldr x6, [x6, #24]
+    mov x15, x7
     br x6
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
     ldr x7, [x28, #CPU_REFILL_RET]
@@ -389,7 +400,11 @@ _hv_xjump_thunk:
     mov sp, x15
     mov x0, x28
     ldr x1, [x7, #8]
-    ldr w2, [x7]
+    tbz x1, #0, 7f
+    ldr x2, [x28, #CPU_VDELTA]
+    add x1, x1, x2
+    sub x1, x1, #1
+7:  ldr w2, [x7]
     and w2, w2, #0x7fffffff
     bl _hv_ijc_resolve
     mov x6, x0
@@ -412,7 +427,11 @@ _hv_xjump_thunk:
     br x6
 3:  stp x0, x1, [x28]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
     ldr x0, [x7, #8]
-    str x0, [x28, #CPU_PC]
+    tbz x0, #0, 8f
+    ldr x1, [x28, #CPU_VDELTA]
+    add x0, x0, x1
+    sub x0, x0, #1
+8:  str x0, [x28, #CPU_PC]
     str xzr, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
     br x1

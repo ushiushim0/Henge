@@ -255,7 +255,7 @@ int main(void) {
         static HvBlock fake[3];
         for (int i = 0; i < 3; i++) {
             fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
-            hv_ijc_fill(&cpu, &fake[i]);
+            hv_ijc_fill(&cpu, &fake[i], fake[i].va);
             ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
         }
         hv_tlb_flush_va_asid(&cpu, 0x100004000ull, 7);
@@ -297,7 +297,7 @@ int main(void) {
         static HvBlock fake[2];
         for (int i = 0; i < 2; i++) {
             fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
-            hv_ijc_fill(&cpu, &fake[i]);
+            hv_ijc_fill(&cpu, &fake[i], fake[i].va);
             ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(vas[i] ^ salt) * 2;
         }
         hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, 7);
@@ -328,7 +328,7 @@ int main(void) {
             uint64_t *ents[2];
             for (int i = 0; i < 2; i++) {
                 fb[i] = (HvBlock){.va = (i ? Q + 0x20 : P + 0x10), .flags = 0, .code = (uint32_t *)(uintptr_t)0x1234};
-                hv_ijc_fill(&cpu, &fb[i]);
+                hv_ijc_fill(&cpu, &fb[i], fb[i].va);
                 ents[i] = m.percpu[0].ijc + (size_t)hv_ijc_index(fb[i].va ^ salt) * 2;
             }
             r->code_pages[10] = 1;
