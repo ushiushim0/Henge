@@ -23,9 +23,16 @@
 
 /* Disk I/O straight between the file and the guest's buffers: the
    segments of one direction, skipping `off` bytes of them, `len` bytes in all.
+   Coalesces contiguous guest host-memory runs into iovecs and issues preadv/pwritev.
    Returns 0, or -1 on a host error or a buffer outside guest RAM. */
 static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t off, uint64_t disk_off, uint32_t len) {
-    for (int s = 0; s < e->nseg && len; s++) {
+    struct iovec iov[HV_VIRTQ_MAX_SEGS];
+    uint64_t gpa[HV_VIRTQ_MAX_SEGS];
+    uint32_t glen[HV_VIRTQ_MAX_SEGS];
+    int nvec = 0, ngpa = 0;
+    uint64_t total = 0;
+    uint32_t rem = len;
+    for (int s = 0; s < e->nseg && rem; s++) {
         const HvVirtqSeg *g = &e->seg[s];
         if (g->write != writable) continue;
         if (off >= g->len) {
@@ -33,17 +40,33 @@ static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t o
             continue;
         }
         uint32_t n = g->len - off;
-        if (n > len) n = len;
-        void *p = hv_phys_ptr(b->vio.m, g->addr + off, n);
+        if (n > rem) n = rem;
+        uint8_t *p = hv_phys_ptr(b->vio.m, g->addr + off, n);
         if (!p) return -1;
-        int r = writable ? hv_disk_read(b->disk, disk_off, p, n) : hv_disk_write(b->disk, disk_off, p, n);
-        if (writable && r == 0) hv_dma_written(b->vio.m, g->addr + off, n);
-        if (r != 0) return -1;
-        disk_off += n;
-        len -= n;
+        if (nvec > 0 && (uint8_t *)iov[nvec - 1].iov_base + iov[nvec - 1].iov_len == p) {
+            iov[nvec - 1].iov_len += n;
+        } else {
+            iov[nvec].iov_base = p;
+            iov[nvec].iov_len = n;
+            nvec++;
+        }
+        if (writable) {
+            gpa[ngpa] = g->addr + off;
+            glen[ngpa] = n;
+            ngpa++;
+        }
+        total += n;
+        rem -= n;
         off = 0;
     }
-    return len ? -1 : 0;
+    if (rem) return -1;
+    if (!total) return 0;
+    int r = writable ? hv_disk_readv(b->disk, disk_off, iov, nvec, total)
+                     : hv_disk_writev(b->disk, disk_off, iov, nvec, total);
+    if (writable && r == 0) {
+        for (int i = 0; i < ngpa; i++) hv_dma_written(b->vio.m, gpa[i], glen[i]);
+    }
+    return r;
 }
 
 static uint32_t readable(const HvVirtqElem *e) {
@@ -118,17 +141,35 @@ static void *worker(void *opaque) {
     uint64_t t_last = now_us(), busy = 0, reqs = 0, bytes = 0, flushes = 0, flush_us = 0;
     for (;;) {
         pthread_mutex_lock(&b->mu);
-        while (b->fence || b->claimed == __atomic_load_n(&b->submitted, __ATOMIC_ACQUIRE)) pthread_cond_wait(&b->cv, &b->mu);
-        HvVblkReq *r = &b->ring[b->claimed % HV_VBLK_RING];
         uint32_t type = 0;
-        hv_virtq_read(&b->vio, &r->e, 0, &type, 4);
-        int fence = type == T_FLUSH || type == T_APPLE_BARRIER;
+        for (;;) {
+            if (b->fence || b->claimed == __atomic_load_n(&b->submitted, __ATOMIC_ACQUIRE)) {
+                pthread_cond_wait(&b->cv, &b->mu);
+                continue;
+            }
+            HvVblkReq *peek = &b->ring[b->claimed % HV_VBLK_RING];
+            hv_virtq_read(&b->vio, &peek->e, 0, &type, 4);
+            int is_write_op = (type == T_OUT || type == T_FLUSH || type == T_APPLE_BARRIER);
+            if (b->wfence && is_write_op) {
+                pthread_cond_wait(&b->cv, &b->mu);
+                continue;
+            }
+            break;
+        }
+        HvVblkReq *r = &b->ring[b->claimed % HV_VBLK_RING];
+        int is_flush = (type == T_FLUSH);
+        int is_barrier = (type == T_APPLE_BARRIER);
+        int is_write = (type == T_OUT || type == T_FLUSH);
         b->claimed++;
-        if (fence) {
+        if (is_flush) {
             b->fence = 1;
             while (b->inflight) pthread_cond_wait(&b->done_cv, &b->mu);
+        } else if (is_barrier) {
+            b->wfence = 1;
+            while (b->winflight) pthread_cond_wait(&b->done_cv, &b->mu);
         }
         b->inflight++;
+        if (is_write) b->winflight++;
         pthread_mutex_unlock(&b->mu);
 
         uint64_t t0 = stats ? now_us() : 0;
@@ -148,10 +189,12 @@ static void *worker(void *opaque) {
         pthread_mutex_lock(&b->mu);
         __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
         b->inflight--;
-        if (fence) b->fence = 0;
+        if (is_write) b->winflight--;
+        if (is_flush) b->fence = 0;
+        if (is_barrier) b->wfence = 0;
         __atomic_add_fetch(&b->completed, 1, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&b->done_cv);
-        if (fence) pthread_cond_broadcast(&b->cv);
+        if (is_flush || is_barrier) pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
         hv_machine_wake(b->vio.m);
     }
@@ -161,9 +204,10 @@ static void *worker(void *opaque) {
 /* CPU thread: hand everything the driver made available to the worker, while the ring has room. */
 static void notify(HvVirtio *v, int q) {
     HvVirtioBlk *b = v->dev;
-    int any = 0;
-    while (b->submitted - b->published < HV_VBLK_RING) {
-        HvVblkReq *r = &b->ring[b->submitted % HV_VBLK_RING];
+    uint32_t added = 0;
+    uint32_t sub = b->submitted;
+    while (sub - b->published < HV_VBLK_RING) {
+        HvVblkReq *r = &b->ring[sub % HV_VBLK_RING];
         int got = hv_virtq_pop(v, q, &r->e);
         if (got < 0) {
             /* A chain this model cannot follow (too many segments, or outside
@@ -178,12 +222,15 @@ static void notify(HvVirtio *v, int q) {
         }
         if (got == 0) break;
         r->q = q;
-        pthread_mutex_lock(&b->mu);
-        __atomic_store_n(&b->submitted, b->submitted + 1, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&b->mu);
-        any = 1;
+        sub++;
+        added++;
     }
-    if (any) pthread_cond_broadcast(&b->cv);
+    if (added) {
+        pthread_mutex_lock(&b->mu);
+        __atomic_store_n(&b->submitted, sub, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&b->cv);
+        pthread_mutex_unlock(&b->mu);
+    }
 }
 
 void hv_virtio_blk_drain(HvVirtioBlk *b) {
@@ -226,7 +273,8 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     pthread_mutex_init(&b->mu, NULL);
     pthread_cond_init(&b->cv, NULL);
     pthread_cond_init(&b->done_cv, NULL);
-    for (int i = 0; i < HV_VBLK_WORKERS; i++) pthread_create(&b->worker[i], NULL, worker, b);
+    b->nworkers = disk->offset ? 2 : HV_VBLK_WORKERS;
+    for (int i = 0; i < b->nworkers; i++) pthread_create(&b->worker[i], NULL, worker, b);
     uint64_t capacity = disk->size / 512;
     /* Apple's driver takes one descriptor per segment from the queue's 256
        and does not use indirect tables: with segments up to 126, two big

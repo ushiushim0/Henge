@@ -25,7 +25,7 @@ typedef struct HvVblkReq {
     int pushed;          /* in the used ring (the slot is free once all before it are too) */
 } HvVblkReq;
 
-#define HV_VBLK_WORKERS 4 /* requests in flight at once: the guest queues many, and each waits on the host disk */
+#define HV_VBLK_WORKERS 6 /* requests in flight at once: the guest queues many, and each waits on the host disk */
 
 typedef struct HvVirtioBlk {
     HvVirtio vio;
@@ -36,11 +36,14 @@ typedef struct HvVirtioBlk {
     uint32_t completed;  /* workers: requests done (in any order) */
     uint32_t claimed;    /* workers: requests taken (under mu) */
     int inflight;        /* taken, not done */
-    int fence;           /* a flush or barrier waits for everything before it: nothing else is taken meanwhile */
+    int winflight;       /* writes/flushes in flight, not done */
+    int fence;           /* a flush waits for everything before it: nothing else is taken meanwhile */
+    int wfence;          /* an Apple barrier waits for earlier writes before allowing later writes */
     pthread_cond_t done_cv;
     uint32_t published;  /* CPU thread: completions pushed to the used ring */
     pthread_mutex_t mu;
     pthread_cond_t cv;
+    int nworkers;
     pthread_t worker[HV_VBLK_WORKERS];
 } HvVirtioBlk;
 

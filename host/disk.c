@@ -190,6 +190,55 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
     return 0;
 }
 
+static int raw_iov(int fd, uint64_t file_off, const struct iovec *iov, int iovcnt, uint64_t total, int is_write) {
+    struct iovec local[128];
+    if (iovcnt <= 0 || iovcnt > 128) return -1;
+    memcpy(local, iov, (size_t)iovcnt * sizeof *local);
+    int idx = 0;
+    while (total) {
+        int nvec = iovcnt - idx;
+        if (nvec > 64) nvec = 64;
+        ssize_t n = is_write ? pwritev(fd, local + idx, nvec, (off_t)file_off)
+                             : preadv(fd, local + idx, nvec, (off_t)file_off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        uint64_t done = (uint64_t)n;
+        file_off += done;
+        total -= done;
+        while (done && idx < iovcnt) {
+            if (done >= local[idx].iov_len) {
+                done -= local[idx].iov_len;
+                idx++;
+            } else {
+                local[idx].iov_base = (uint8_t *)local[idx].iov_base + done;
+                local[idx].iov_len -= (size_t)done;
+                done = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+int hv_disk_readv(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt, uint64_t total_len) {
+    if (off > d->size || total_len > d->size - off) return -1;
+    if (!d->ov && total_len <= DISK_IO_CHUNK) return raw_iov(d->fd, d->offset + off, iov, iovcnt, total_len, 0);
+    for (int i = 0; i < iovcnt; i++) {
+        if (hv_disk_read(d, off, iov[i].iov_base, iov[i].iov_len) != 0) return -1;
+        off += iov[i].iov_len;
+    }
+    return 0;
+}
+
+int hv_disk_writev(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt, uint64_t total_len) {
+    if (d->readonly || off > d->size || total_len > d->size - off) return -1;
+    if (!d->ov && total_len <= DISK_IO_CHUNK) return raw_iov(d->wfd >= 0 ? d->wfd : d->fd, d->offset + off, iov, iovcnt, total_len, 1);
+    for (int i = 0; i < iovcnt; i++) {
+        if (hv_disk_write(d, off, iov[i].iov_base, iov[i].iov_len) != 0) return -1;
+        off += iov[i].iov_len;
+    }
+    return 0;
+}
+
 /* HV_FLUSH: 0 fsync; 1 nothing here, what was written is safe in the host's cache as long as the
    host runs; 2 fcntl(F_BARRIERFSYNC). */
 int hv_disk_flush(HvDisk *d) {
