@@ -105,6 +105,13 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
     }
 }
 
+/* HV_VIRTIO_CFG_LOG (debugging): the device config fields, ISR reads and common writes the drivers make. */
+static int cfg_logging(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("HV_VIRTIO_CFG_LOG") != NULL;
+    return on;
+}
+
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvVirtio *v = d->opaque;
     if (bar != BAR) return ~0ull;
@@ -113,15 +120,14 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         uint8_t isr = v->isr;
         v->isr = 0;
         hv_pci_set_intx(&v->pci, 0);
+        if (cfg_logging() && isr & 2) fprintf(stderr, "virtio %04x: ISR read %x\n", v->pci.config[2] | v->pci.config[3] << 8, isr);
         return isr;
     }
     if (off < NOTIFY) {
         uint64_t r = 0;
         uint32_t o = (uint32_t)(off - DEVICE);
         if (o < v->config_len) memcpy(&r, v->config + o, size > v->config_len - o ? v->config_len - o : size);
-        static int cfg_log = -1;
-        if (cfg_log < 0) cfg_log = getenv("HV_VIRTIO_CFG_LOG") != NULL;
-        if (cfg_log) /* debugging: which device config fields the driver reads */
+        if (cfg_logging()) /* debugging: which device config fields the driver reads */
             fprintf(stderr, "virtio %04x:%04x config read +%u (%u) = %llx\n", v->pci.config[0] | v->pci.config[1] << 8,
                     v->pci.config[2] | v->pci.config[3] << 8, o, size, (unsigned long long)r);
         return r;
@@ -133,6 +139,9 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, unsigned
     HvVirtio *v = d->opaque;
     if (bar != BAR) return;
     if (off < ISR) {
+        if (cfg_logging() && (off == 0x0c || off == 0x14 || off == 0x1c || off == 0x16) && (v->pci.config[2] == 0x45))
+            fprintf(stderr, "virtio %04x: common write +%llx (%u) = %llx\n", v->pci.config[2] | v->pci.config[3] << 8,
+                    (unsigned long long)off, size, (unsigned long long)val);
         common_write(v, off, val, size);
     } else if (off >= DEVICE && off < NOTIFY) {
         if (v->config_write) v->config_write(v, (uint32_t)(off - DEVICE), val, size);

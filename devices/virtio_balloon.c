@@ -130,7 +130,11 @@ static void config_write(HvVirtio *v, uint32_t off, uint64_t val, unsigned size)
 HvVirtioBalloon *hv_virtio_balloon_create(HvMachine *m, HvPcie *bus, uint8_t *ram, uint64_t ram_pa, uint64_t ram_size, int ram_fd) {
     HvVirtioBalloon *b = calloc(1, sizeof *b);
     HvVirtio *v = &b->vio;
-    hv_virtio_init(v, m, 5, 0x058000, 2, 0); /* memory controller, other; VERSION_1 only */
+    /* memory controller, other; VERSION_1 only. HV_BALLOON_FEATURES (hex, experiment): device features to offer too,
+       with a third queue (stats) when bit 1 is in them. */
+    const char *feat = getenv("HV_BALLOON_FEATURES");
+    uint64_t features = feat ? strtoull(feat, NULL, 16) : 0;
+    hv_virtio_init(v, m, 5, 0x058000, features & 2 ? 3 : 2, features);
     v->dev = b;
     v->notify = notify;
     v->config_write = config_write;

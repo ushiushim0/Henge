@@ -308,7 +308,15 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_knob(JNIEnv *env, jclass c
     const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
     int r = 0;
     if (name && !strcmp(name, "HV_ADPF")) hv_adpf_set(value), r = 1; /* not the translator's: nothing to flush */
-    else if (name) r = hv_knob_set(hv_vm_machine(), name, value);
+    else if (name && !strcmp(name, "HV_BALLOON")) { /* MB the guest should hand back (the device: HV_BALLOON set at boot) */
+        HvVirtioBalloon *b = hv_vm_board()->balloon;
+        if (b && value >= 0) {
+            fprintf(stderr, "hayate: balloon: the guest has handed over %llu MB; asking for %d MB\n",
+                    (unsigned long long)(hv_virtio_balloon_actual(b) >> 20), (int)value);
+            hv_virtio_balloon_set_target(b, (uint64_t)value << 20);
+            r = 1;
+        }
+    } else if (name) r = hv_knob_set(hv_vm_machine(), name, value);
     if (name) {
         fprintf(stderr, "hayate: knob %s=%d %s\n", name, (int)value, r ? "set" : "unknown");
         (*env)->ReleaseStringUTFChars(env, jname, name);
