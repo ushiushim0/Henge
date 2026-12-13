@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #ifdef __ANDROID__
 #include <mach/mach_time.h> /* android/compat: the counter's scale */
+#include "android_host.h"
 #endif
 
 #include "classify.h"
@@ -38,7 +39,7 @@ typedef struct {
     uint8_t cold; /* the instruction is in the cold part */
 } LitFix;
 
-enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_GROUP };
+enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP };
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
@@ -56,6 +57,7 @@ typedef struct {
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
+    uint8_t from_cold;  /* branch is in cold part (group fallback copies) */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -255,6 +257,7 @@ static uint64_t slide_mark(const Emit *e, uint64_t va) {
 static void put_ool(Emit *e, Ool o) {
     o.at = e->n - 1; /* the branch just emitted */
     o.site = e->cur_pc;
+    o.from_cold = (uint8_t)(e->in_cold && !e->flat);
     e->ool[e->nool++] = o;
 }
 
@@ -1033,8 +1036,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put_helper(e, pc, insn, HV_OP_UNDEF);
         return;
     }
-    static int c_excl = -1; /* HV_C_EXCL: keep every exclusive on the C path (debugging) */
+    static int c_excl = -1; /* HV_C_EXCL: keep every exclusive on the C path (debugging or pre-LSE host) */
+#ifdef __ANDROID__
+    if (c_excl < 0) c_excl = getenv("HV_C_EXCL") != NULL || !hv_android_has_atomics();
+#else
     if (c_excl < 0) c_excl = getenv("HV_C_EXCL") != NULL;
+#endif
     if (op.kind == HV_MEM_EXCL && op.bytes == 1u << op.size && !e->slow_mem && !c_excl) {
         translate_excl(e, insn, pc);
         return;
@@ -1163,9 +1170,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
-    /* Writeback forms change their base, and the retry recomputes it: those
-       (and RMW, exclusive and vector forms) go straight to the helper. */
-    int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
+    /* Writeback and vector/RMW forms that fail only on TLB miss can safely retry after hv_tlb_refill
+       (base writeback runs after the TLB check; aligned/atomic ops with op.align stay in helper if misaligned). */
+    int can_refill = !op.align && op.bytes >= 1 && op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
@@ -1519,6 +1526,21 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         e->flags = flags;
         return 2;
     }
+    if (!imm_form && reg == (3u << 14 | 0u << 11 | 1u << 7 | 0u << 3 | 0u)) { /* MSR SCTLR_EL1, Xt */
+        int rt = insn & 0x1f;
+        if (rt == 31) put(e, 0xd2800006u);                                           /* movz x6, #0 */
+        else if (is_stolen(rt)) put(e, LDR_X(6, 28, slot_of(rt)));
+        else put(e, MOV_X(6, rt));
+        put(e, LDR_X(7, 28, HV_CPU_SCTLR_EL1));
+        put(e, 0xca000000u | 6u << 16 | 7u << 5 | 7u);                               /* eor x7, x7, x6 */
+        put(e, 0xd2800000u | (1u << 5) | 15u);                                       /* movz x15, #0x0001 */
+        put(e, 0xf2a00000u | (0x0308u << 5) | 15u);                                  /* movk x15, #0x0308, lsl #16 (M|WXN|E0E|EE) */
+        put(e, 0x8a000000u | 15u << 16 | 7u << 5 | 7u);                              /* and x7, x7, x15 (NZCV untouched) */
+        put(e, CBNZ_X(7));
+        put_ool(e, (Ool){.kind = OOL_MSR, .pc = pc, .insn = insn});
+        put(e, STR_X(6, 28, HV_CPU_SCTLR_EL1));
+        return 1;
+    }
     return 0;
 }
 
@@ -1532,9 +1554,9 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     static int type = -1;
 #ifdef __ANDROID__
     /* No commpage: mach_absolute_time is CNTVCT_EL0 scaled to 24 MHz (android/compat/mach/mach_time.h).
-       Type 4 reads CNTVCT and, when the host counter runs at 19.2 MHz, adds a quarter of it (x5/4 exactly);
-       any other frequency goes through the helper, which scales in C. */
-    if (type < 0) type = hv_android_cnt_mult == 1ull << 32 ? 4 : hv_android_cnt_mult == 5ull << 30 ? 5 : 0;
+       Type 4 reads CNTVCT (24 MHz), type 5 scales 19.2 MHz (x5/4), type 6 scales any other host
+       counter frequency inline using hv_android_cnt_mult via UMULH+MUL+EXTR. */
+    if (type < 0) type = hv_android_cnt_mult == 1ull << 32 ? 4 : hv_android_cnt_mult == 5ull << 30 ? 5 : 6;
 #else
     if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
 #endif
@@ -1553,7 +1575,14 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     if (type >= 4) {
         put(e, 0xd5033fdfu);                                             /* isb */
         put(e, 0xd53be040u | (uint32_t)r);                               /* mrs r, cntvct_el0 */
-        if (type == 5) put(e, 0x8b400000u | 2u << 10 | (uint32_t)r << 16 | (uint32_t)r << 5 | (uint32_t)r); /* add r, r, r, lsr #2 */
+        if (type == 5) {
+            put(e, 0x8b400000u | 2u << 10 | (uint32_t)r << 16 | (uint32_t)r << 5 | (uint32_t)r); /* add r, r, r, lsr #2 */
+        } else if (type == 6) {
+            put_mov_imm(e, 6, hv_android_cnt_mult, 4);
+            put(e, 0x9bc07c00u | 6u << 16 | (uint32_t)r << 5 | 7u);       /* umulh x7, r, x6 */
+            put(e, 0x9b007c00u | 6u << 16 | (uint32_t)r << 5 | 6u);       /* mul x6, r, x6 */
+            put(e, 0x93c08000u | 6u << 16 | 7u << 5 | (uint32_t)r);       /* extr r, x7, x6, #32 */
+        }
     } else
 #endif
     {
@@ -1607,14 +1636,44 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
         else put_store_field(e, rt, off);
         return 1;
     }
-    case SR(3, 0, 1, 0, 0): /* SCTLR_EL1, ESR_EL1, FAR_EL1: reads (writes have side effects or are rare) */
+    case SR(3, 0, 1, 0, 0): /* SCTLR_EL1, ESR_EL1, FAR_EL1, TCR_EL1, TTBR0/1_EL1, CPACR_EL1, VBAR_EL1, CNTKCTL_EL1: reads */
     case SR(3, 0, 5, 2, 0):
-    case SR(3, 0, 6, 0, 0): {
+    case SR(3, 0, 6, 0, 0):
+    case SR(3, 0, 2, 0, 2):
+    case SR(3, 0, 2, 0, 0):
+    case SR(3, 0, 2, 0, 1):
+    case SR(3, 0, 1, 0, 2):
+    case SR(3, 0, 12, 0, 0):
+    case SR(3, 0, 14, 1, 0): {
         if (!read || !el1) return 0;
-        uint32_t off = reg == SR(3, 0, 1, 0, 0) ? HV_CPU_SCTLR_EL1 : reg == SR(3, 0, 5, 2, 0) ? HV_CPU_ESR_EL1 : HV_CPU_FAR_EL1;
+        uint32_t off = reg == SR(3, 0, 1, 0, 0)   ? HV_CPU_SCTLR_EL1
+                     : reg == SR(3, 0, 5, 2, 0)   ? HV_CPU_ESR_EL1
+                     : reg == SR(3, 0, 6, 0, 0)   ? HV_CPU_FAR_EL1
+                     : reg == SR(3, 0, 2, 0, 2)   ? HV_CPU_TCR_EL1
+                     : reg == SR(3, 0, 2, 0, 0)   ? HV_CPU_TTBR0_EL1
+                     : reg == SR(3, 0, 2, 0, 1)   ? HV_CPU_TTBR1_EL1
+                     : reg == SR(3, 0, 1, 0, 2)   ? HV_CPU_CPACR_EL1
+                     : reg == SR(3, 0, 12, 0, 0)  ? HV_CPU_VBAR_EL1
+                                                  : HV_CPU_CNTKCTL_EL1;
         put_load_field(e, rt, off);
         return 1;
     }
+    case SR(3, 0, 7, 4, 0):  /* PAR_EL1 */
+    case SR(3, 0, 13, 0, 1): { /* CONTEXTIDR_EL1 */
+        if (!el1) return 0;
+        uint32_t off = reg == SR(3, 0, 7, 4, 0) ? HV_CPU_PAR_EL1 : HV_CPU_CONTEXTIDR_EL1;
+        if (read) put_load_field(e, rt, off);
+        else put_store_field(e, rt, off);
+        return 1;
+    }
+    case SR(3, 0, 4, 2, 3): /* PAN: read from block flags */
+        if (!read || !el1) return 0;
+        put_const_to(e, rt, (e->flags & HV_BLOCK_PAN) ? (1ull << 22) : 0);
+        return 1;
+    case SR(3, 0, 4, 2, 4): /* UAO: one bit of PSTATE */
+        if (!el1) return 0;
+        put_pstate_bit(e, rt, 23, read);
+        return 1;
     case SR(3, 0, 4, 1, 0): /* SP_EL0: only while it is banked (SPSel = 1) */
         if (!el1 || !spx) return 0;
         if (read) put_load_field(e, rt, HV_CPU_SP_EL0);
@@ -1795,6 +1854,13 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             else put_branch_exit(e, pc + 4, 0);
             return 1;
         }
+#ifdef __ANDROID__
+        if (insn == 0xd50330ffu && !hv_android_has_sb()) {
+            put(e, 0xd5033f9fu); /* dsb sy */
+            put(e, 0xd5033fdfu); /* isb */
+            return 0;
+        }
+#endif
         put(e, insn); /* DSB, DMB, SB */
         return 0;
     }
@@ -1849,14 +1915,16 @@ static uint32_t link_site(Emit *e, uint32_t at) {
 static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
+        int from_cold = o->from_cold && !e->flat;
         int refill = o->kind == OOL_SLOW && o->rflags;
         uint32_t retry = o->retry;
-        if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
+        if (refill && !e->flat && !from_cold) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             put(e, B_OP);
             plink(e, retry, 1, o->retry, 0);
         }
-        uint32_t site_at = link_site(e, o->at);
+        uint32_t site_at = from_cold ? o->at : link_site(e, o->at);
+        if (from_cold) link_here(e, o->at, 1);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
             put(e, LDR_X(o->u, o->t, o->tag_off));
             put(e, SUB_X(o->u, o->addr, o->u));
@@ -1864,12 +1932,12 @@ static void emit_ool(Emit *e) {
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
             put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->at + 1, 0);
+            plink(e, e->n - 1, 1, o->at + 1, from_cold);
         }
         if (o->kind == OOL_GROUP) {
             unspill(e, o->restore, o->nrestore);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, 0);
+            plink(e, e->n - 1, 1, e->grp[o->pc].copy_at, !e->flat);
             continue;
         }
         if (refill) {
@@ -1880,7 +1948,7 @@ static void emit_ool(Emit *e) {
             unspill(e, o->restore, o->nrestore);
             put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->join, 0);
+            plink(e, e->n - 1, 1, o->join, from_cold);
             continue;
         }
         unspill(e, o->restore, o->nrestore);
@@ -1889,14 +1957,17 @@ static void emit_ool(Emit *e) {
             put_branch_exit(e, o->pc, o->plain); /* branches, and exits for interrupts let through */
             /* With nothing to do on the way, chaining can take the hot part's own branch there:
                a taken branch that goes where it means to, like the guest's, in place of two. */
-            if (e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
+            if (e->site_direct && !o->nrestore && !from_cold && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
                 e->site[e->nsite - 1].has_cond = 1;
                 e->site[e->nsite - 1].cond_at = site_at;
             }
+        } else if (o->kind == OOL_MSR) {
+            put_helper(e, o->pc, o->insn, HV_OP_MSR);
+            put_exit(e, o->pc + 4);
         } else {
             put_helper(e, o->pc, o->insn, o->kind == OOL_SYS ? HV_OP_SYS : o->kind == OOL_MRS ? HV_OP_MRS : HV_OP_MEM);
             put(e, B_OP);
-            plink(e, e->n - 1, 1, o->join, 0);
+            plink(e, e->n - 1, 1, o->join, from_cold);
         }
     }
 }
@@ -1924,9 +1995,32 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if (i > 0 && (va + 4ull * i == e->m->stop_pc || va + 4ull * i == e->m->stop_pc2)) break;
         HvInsnKind kind = hv_classify(insn);
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
-        if (kind == HV_INSN_COPY && (insn & 0xfffff01fu) == 0xd503201fu) continue; /* hints (NOP, BTI): no register */
-        if (kind == HV_INSN_COPY || kind == HV_INSN_PCREL || kind == HV_INSN_LOAD_LITERAL) {
-            KILL(insn);
+        if (kind == HV_INSN_COPY) {
+            if ((insn & 0xfffff01fu) == 0xd503201fu) continue; /* hints (NOP, BTI): no register */
+            /* Track ADD/SUB Xb, Xb, #imm (64-bit, non-flag-setting) when base Xb has an active group. */
+            if ((insn & 0xbf800000u) == 0x91000000u) {
+                int rd = (int)(insn & 31), rn = (int)((insn >> 5) & 31);
+                if (rd == rn && cur[rd] >= 0) {
+                    int64_t imm = (int64_t)((insn >> 10) & 0xfff);
+                    if ((insn >> 22) & 1) imm <<= 12;
+                    if ((insn >> 30) & 1) imm = -imm;
+                    delta[rd] += imm;
+                    continue;
+                }
+            }
+            uint32_t f = hv_gpr_fields(insn);
+            int rd = (int)(insn & 31);
+            if ((f & HV_FIELD_RD) && (rd != 31 || (f & HV_FIELD_RD_SP))) KILL(rd);
+            continue;
+        }
+        if (kind == HV_INSN_PCREL) {
+            int rd = (int)(insn & 31);
+            if (rd != 31) KILL(rd);
+            continue;
+        }
+        if (kind == HV_INSN_LOAD_LITERAL) {
+            int rd = (int)(insn & 31);
+            if (!((insn >> 26) & 1) && rd != 31) KILL(rd);
             continue;
         }
         if (kind == HV_INSN_PAC) {
@@ -2004,7 +2098,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     }
 }
 
-/* After the block: each live group's plain copy. Returns -1 if they do not fit. */
+/* After the block: each live group's plain copy in the cold buffer. Returns -1 if they do not fit. */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
     e->nogroup = 1;
     for (uint32_t k = 0; k < e->ngrp; k++) {
@@ -2013,14 +2107,14 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
         for (uint32_t i = g->first; i <= end; i++) {
-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
+            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 8 > MAX_RELS) return -1;
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
             e->u_prev = e->u_live = 0;
             if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
         }
         put(e, B_OP);
-        patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
+        plink(e, e->n - 1, 1, e->after[end], 0);
     }
     return 0;
 }
@@ -2064,6 +2158,23 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
         ended = translate_one(e, code[i], pc);
+        if (e->u_prev && !e->u_live) {
+            /* Keep x15 gaddend alive across copied ALU/SIMD instructions that don't touch x15. */
+            HvInsnKind ck = hv_classify(code[i]);
+            if (ck == HV_INSN_COPY) {
+                uint32_t cf = hv_gpr_fields(code[i]);
+                int touches_x15 = 0;
+                for (int fi = 0; fi < 4; fi++) {
+                    if (cf & (1u << fi)) {
+                        int r = hv_field_reg(code[i], fi);
+                        if (r == 15 || (r == 18 && fi == 0) || (is_stolen(r) && !is_free(r))) touches_x15 = 1;
+                    }
+                }
+                if (!touches_x15) e->u_live = e->u_prev;
+            } else if (ck == HV_INSN_PREFETCH) {
+                e->u_live = e->u_prev;
+            }
+        }
         if (m->stats_interval) {
             HvInsnKind k = hv_classify(code[i]);
             m->stats.kind_insns[k & 15]++;
@@ -2076,8 +2187,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
     uint32_t inline_words = e->n;
-    if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     cold_on(e);
+    if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     emit_ool(e);
     if (e->shared) {
         /* The entry branch-cache hits take (hv_ijc_fill): host x15 is the tag, VA ^ salt with the salt above bit 47,

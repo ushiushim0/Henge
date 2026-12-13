@@ -93,6 +93,14 @@ typedef struct HvCpu {
     /* 0x518: HV_SHARE: a shared block's slide, the running process's VA of its code minus the canonical VA it was
        translated at (HvRam.cva). Set by whatever enters a shared block other than a chained branch in its page. */
     int64_t vdelta;
+    uint64_t tcr_el1;        /* 0x520 */
+    uint64_t ttbr0_el1;      /* 0x528 */
+    uint64_t ttbr1_el1;      /* 0x530 */
+    uint64_t par_el1;        /* 0x538 */
+    uint64_t contextidr_el1; /* 0x540 */
+    uint64_t cpacr_el1;      /* 0x548 */
+    uint64_t vbar_el1;       /* 0x550 */
+    uint64_t cntkctl_el1;    /* 0x558 */
     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -111,19 +119,11 @@ typedef struct HvCpu {
        compare-and-swap against the value the LDXR saw, the way QEMU does it, so
        another CPU's store in between makes it fail. */
 
-    uint64_t tcr_el1;
-    uint64_t ttbr0_el1;
-    uint64_t ttbr1_el1;
     uint64_t mair_el1;
     uint64_t amair_el1;
-    uint64_t vbar_el1;
-    uint64_t par_el1;
     uint64_t afsr0_el1, afsr1_el1;
-    uint64_t contextidr_el1;
-    uint64_t cpacr_el1;
     uint64_t mdscr_el1;
     uint64_t csselr_el1;
-    uint64_t cntkctl_el1;
     uint64_t actlr_el1;
     uint64_t sctlr_seen;     /* MMU/FP state the current TLB contents were filled under */
     uint64_t timer_due;      /* host time this CPU's timer next fires (the dispatcher's last tick said), 0: none */
@@ -217,6 +217,14 @@ typedef struct HvCpu {
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
 #define HV_CPU_VDELTA      0x518
+#define HV_CPU_TCR_EL1     0x520
+#define HV_CPU_TTBR0_EL1   0x528
+#define HV_CPU_TTBR1_EL1   0x530
+#define HV_CPU_PAR_EL1     0x538
+#define HV_CPU_CONTEXTIDR_EL1 0x540
+#define HV_CPU_CPACR_EL1   0x548
+#define HV_CPU_VBAR_EL1    0x550
+#define HV_CPU_CNTKCTL_EL1 0x558
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -228,6 +236,14 @@ typedef struct HvCpu {
 _Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, pc) == HV_CPU_PC, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, vdelta) == HV_CPU_VDELTA, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ttbr0_el1) == HV_CPU_TTBR0_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ttbr1_el1) == HV_CPU_TTBR1_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, par_el1) == HV_CPU_PAR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, contextidr_el1) == HV_CPU_CONTEXTIDR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cpacr_el1) == HV_CPU_CPACR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, vbar_el1) == HV_CPU_VBAR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cntkctl_el1) == HV_CPU_CNTKCTL_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, nzcv) == HV_CPU_NZCV, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, exit_routine) == HV_CPU_EXIT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, spill) == HV_CPU_SPILL(0), "HvCpu layout");

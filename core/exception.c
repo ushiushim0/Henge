@@ -82,22 +82,36 @@ void hv_raise_undef(HvCpu *cpu, uint64_t pc) {
     static int reported;
     if (cpu->el == 0 && ((pc >> 55) & 1) && reported++ < 3) hv_debug_el0_in_kernel(cpu, "undef");
     if (cpu->m->log) {
-        uint32_t insn = 0;
-        uint64_t pa;
-        if (!hv_mmu_access(cpu, pc, HV_ACC_EXEC, cpu->el, &pa)) hv_phys_read(cpu->m, pa, &insn, 4);
-        fprintf(stderr, "undefined: pc %llx insn %08x el%u\n", (unsigned long long)pc, insn, cpu->el);
-        if (cpu->el == 1) { /* a kernel assert: its backtrace, from the frame pointers (lr first) */
-            fprintf(stderr, "  backtrace: lr %llx", (unsigned long long)(cpu->x[30] | 0xffffff8000000000ull));
-            uint64_t fp = cpu->x[29];
-            for (int i = 0; i < 24 && fp; i++) {
-                uint64_t fr[2], fpa;
-                if (hv_mmu_access(cpu, fp, HV_ACC_READ, 1, &fpa) || hv_phys_read(cpu->m, fpa, fr, 16)) break;
-                uint64_t ret = fr[1] | 0xffffff8000000000ull; /* strip the PAC bits */
-                fprintf(stderr, " %llx", (unsigned long long)ret);
-                if (fr[0] <= fp) break;
-                fp = fr[0];
+        static uint32_t undef_logs;
+        static uint64_t last_undef_pc;
+        static uint32_t same_pc_count;
+        int show = cpu->m->log >= 2;
+        if (!show) {
+            if (pc == last_undef_pc) same_pc_count++;
+            else last_undef_pc = pc, same_pc_count = 1;
+            show = undef_logs < 32 && same_pc_count <= 4;
+        }
+        if (show) {
+            undef_logs++;
+            uint32_t insn = 0;
+            uint64_t pa;
+            if (!hv_mmu_access(cpu, pc, HV_ACC_EXEC, cpu->el, &pa)) hv_phys_read(cpu->m, pa, &insn, 4);
+            fprintf(stderr, "undefined: pc %llx insn %08x el%u\n", (unsigned long long)pc, insn, cpu->el);
+            if (cpu->el == 1) { /* a kernel assert: its backtrace, from the frame pointers (lr first) */
+                fprintf(stderr, "  backtrace: lr %llx", (unsigned long long)(cpu->x[30] | 0xffffff8000000000ull));
+                uint64_t fp = cpu->x[29];
+                for (int i = 0; i < 24 && fp; i++) {
+                    uint64_t fr[2], fpa;
+                    if (hv_mmu_access(cpu, fp, HV_ACC_READ, 1, &fpa) || hv_phys_read(cpu->m, fpa, fr, 16)) break;
+                    uint64_t ret = fr[1] | 0xffffff8000000000ull; /* strip the PAC bits */
+                    fprintf(stderr, " %llx", (unsigned long long)ret);
+                    if (fr[0] <= fp) break;
+                    fp = fr[0];
+                }
+                fprintf(stderr, "\n  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
             }
-            fprintf(stderr, "\n  vbar %llx\n", (unsigned long long)cpu->vbar_el1);
+            if (cpu->m->log < 2 && undef_logs == 32)
+                fprintf(stderr, "undefined: further warnings suppressed (set log >= 2 for all)\n");
         }
     }
     hv_raise_sync(cpu, HV_EC_UNKNOWN, 0, 0, pc);

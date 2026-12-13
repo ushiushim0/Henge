@@ -5,6 +5,10 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/falloc.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,13 +46,19 @@ static int open_split(HvJitRegion *region, size_t bytes) {
         rx = mmap(NULL, bytes, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
         rw = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     }
-    close(fd);
     if (rx == MAP_FAILED || rw == MAP_FAILED) {
+        close(fd);
         if (rx != MAP_FAILED) munmap(rx, bytes);
         if (rw != MAP_FAILED) munmap(rw, bytes);
         return -1;
     }
-    if (hv_jit_region_attach(region, rx, rw, bytes) != 0) return -1;
+    if (hv_jit_region_attach(region, rx, rw, bytes) != 0) {
+        close(fd);
+        munmap(rx, bytes);
+        munmap(rw, bytes);
+        return -1;
+    }
+    region->fd = fd;
     region->owned = 1;
     return 0;
 }
@@ -66,6 +76,7 @@ static int open_rwx(HvJitRegion *region, size_t bytes) {
 
 int hv_jit_region_open(HvJitRegion *region, size_t bytes) {
     memset(region, 0, sizeof *region);
+    region->fd = -1;
 #ifndef __APPLE__
     /* HV_JIT_RWX=1: the single RWX mapping; otherwise the split one, and RWX if that is refused. */
     if (getenv("HV_JIT_RWX") && !getenv("HV_JIT_SPLIT")) return open_rwx(region, bytes);
@@ -90,7 +101,10 @@ int hv_jit_region_open(HvJitRegion *region, size_t bytes) {
 
 int hv_jit_region_attach(HvJitRegion *region, void *rx, void *rw, size_t bytes) {
     memset(region, 0, sizeof *region);
-    if (!rx || !rw || bytes < 4096) return -1;
+    region->fd = -1;
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t min_bytes = pg > 0 ? (size_t)pg : 4096;
+    if (!rx || !rw || bytes < min_bytes) return -1;
     region->base = rx;
     region->rw_diff = (intptr_t)((uint8_t *)rw - (uint8_t *)rx);
     region->capacity = bytes / sizeof(uint32_t);
@@ -103,7 +117,27 @@ void hv_jit_region_close(HvJitRegion *region) {
         if (region->rw_diff) munmap((uint8_t *)region->base + region->rw_diff, bytes);
         munmap(region->base, bytes);
     }
+    if (region->fd >= 0) close(region->fd);
     memset(region, 0, sizeof *region);
+    region->fd = -1;
+}
+
+void hv_jit_region_discard(HvJitRegion *region, size_t word_off, size_t words) {
+#ifdef __linux__
+    if (!region->owned || !region->base || !words) return;
+    long pg_l = sysconf(_SC_PAGESIZE);
+    size_t pg = pg_l > 0 ? (size_t)pg_l : 4096;
+    size_t start = ((word_off * sizeof(uint32_t)) + pg - 1) & ~(pg - 1);
+    size_t end = ((word_off + words) * sizeof(uint32_t)) & ~(pg - 1);
+    if (end <= start) return;
+    if (region->fd >= 0) {
+        if (fallocate(region->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)start, (off_t)(end - start)) == 0)
+            return;
+    }
+    if (!region->rw_diff) madvise((uint8_t *)region->base + start, end - start, MADV_DONTNEED);
+#else
+    (void)region, (void)word_off, (void)words;
+#endif
 }
 
 void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t bytes) {

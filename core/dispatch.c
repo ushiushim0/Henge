@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <dlfcn.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <unistd.h>
 
 #include "exception.h"
@@ -17,6 +20,9 @@
 
 /* The translation statistics' record of code translated before (lookup): emptied by a full flush. */
 static uint64_t seen_va[1 << 20], seen_vapa[1 << 20], seen_pa[1 << 20];
+/* First-translation bitmap for dyld shared-region blocks (2^24 bits = 2 MB): blocks re-executed
+   after a segment rotation are promoted to the keep area while headroom remains for EL1 kernel code. */
+static uint64_t seen_sr[1 << 18];
 
 /* The layout (HvMachine.nseg): HV_SEGS segments (each at least 4 MB; 1 if there is no room: the whole region but the
    keep area emptied at once), then the keep area, the top HV_KEEP percent (0: none, the kernel's code in segments). */
@@ -42,18 +48,25 @@ void hv_keep_layout(HvMachine *m) {
     m->seg_slots = (m->max_slots - kslots) / (uint32_t)nseg;
 }
 
-/* Where a B, B.cond, CBZ or CBNZ goes (NULL: another instruction). */
-static const uint32_t *branch_dest(const uint32_t *w) {
-    uint32_t i = *w;
-    if ((i & 0xfc000000u) == 0x14000000u) return w + ((int32_t)(i << 6) >> 6);
-    if ((i & 0xff000010u) == 0x54000000u || (i & 0x7e000000u) == 0x34000000u) return w + ((int32_t)(i << 8) >> 13);
-    if ((i & 0x7e000000u) == 0x36000000u) return w + ((int32_t)(i << 13) >> 18); /* TBZ, TBNZ */
-    return NULL;
-}
-
 /* Empty the next segment, to fill it now. Every other CPU is parked. The blocks there go, and every way into them
    from the blocks that stay: branch caches and return tables (all of them, by their salts), and chained exits, which
    go back to their stubs. */
+static void discard_slice(void *base, size_t elemsz, size_t lo_i, size_t hi_i, size_t pg) {
+#ifdef __linux__
+    if (!base || hi_i <= lo_i) return;
+    size_t a0 = (lo_i * elemsz + pg - 1) & ~(pg - 1);
+    size_t a1 = (hi_i * elemsz) & ~(pg - 1);
+    if (a1 > a0) madvise((uint8_t *)base + a0, a1 - a0, MADV_DONTNEED);
+#else
+    (void)base, (void)elemsz, (void)lo_i, (void)hi_i, (void)pg;
+#endif
+}
+
+static size_t host_page_size(void) {
+    long pg = sysconf(_SC_PAGESIZE);
+    return pg > 0 ? (size_t)pg : 4096;
+}
+
 void hv_flush_segment(HvMachine *m) {
     uint32_t s = (m->seg_cur + 1) % m->nseg;
     m->stats.block_flushes++;
@@ -87,11 +100,9 @@ void hv_flush_segment(HvMachine *m) {
     for (uint32_t r = 0; r < nr; r++)
         for (uint32_t i = rng[r][0]; i < rng[r][1]; i++) {
             uint64_t t = m->slots[i];
+            /* chain() claims each slot via CAS 0 -> b->code (and xa slots under tr_mu), so site/cond always match slots[i]. */
+            if (!t || !IN_SEG(t)) continue;
             uint32_t *site = hv_jit_at(m, m->slot_site[i]), *stub = hv_jit_at(m, m->slot_stub[i]), *cond = hv_jit_at(m, m->slot_cond[i]);
-            /* The slot, or the B and conditional branch chaining rewrote (two CPUs chaining one exit at once may
-               leave them to different blocks), into this segment: unchained. */
-            const uint32_t *sd = site ? branch_dest(site) : NULL, *cd = cond ? branch_dest(cond) : NULL;
-            if (!(t && IN_SEG(t)) && !(sd && IN_SEG(sd)) && !(cd && IN_SEG(cd))) continue;
             m->slots[i] = 0;
             m->slot_xpa[i] = 0;
             if (site && stub) {
@@ -120,7 +131,8 @@ void hv_flush_segment(HvMachine *m) {
             m->nxchained++;
         }
     m->seg_nslots[s] = 0;
-    /* The blocks that stay, packed, and the hash made again from them. */
+    /* The blocks that stay, packed, and the hash made again from them.
+       Keep segment pages resident (no STW fallocate punch-hole / MADV_DONTNEED) so reuse avoids TLB shootdowns and minor faults. */
     int n = 0;
     for (int i = 0; i < m->nblocks; i++)
         if (!IN_SEG(m->blocks[i].code)) m->blocks[n++] = m->blocks[i];
@@ -155,6 +167,7 @@ void hv_flush_blocks(HvMachine *m) {
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     memset(m->hash, 0, sizeof m->hash);
+    memset(seen_sr, 0, sizeof seen_sr);
     if (m->stats_interval) memset(seen_va, 0, sizeof seen_va), memset(seen_vapa, 0, sizeof seen_vapa), memset(seen_pa, 0, sizeof seen_pa);
     m->nblocks = 0;
     m->nslots = 0;
@@ -175,6 +188,17 @@ void hv_flush_blocks(HvMachine *m) {
         uint32_t *rw = (uint32_t *)((uint8_t *)m->jit.base + m->jit.rw_diff);
         for (size_t i = 0; i < bytes / 4; i++) rw[i] = 0;
         hv_jit_finish(&m->jit, m->jit.base, m->jit.capacity);
+    } else {
+        hv_jit_region_discard(&m->jit, 0, m->jit.capacity);
+        size_t pg = host_page_size();
+        discard_slice(m->blocks, sizeof *m->blocks, 0, m->max_blocks, pg);
+        discard_slice(m->slots, sizeof *m->slots, 0, m->max_slots, pg);
+        discard_slice(m->slot_site, sizeof *m->slot_site, 0, m->max_slots, pg);
+        discard_slice(m->slot_stub, sizeof *m->slot_stub, 0, m->max_slots, pg);
+        discard_slice(m->slot_cond, sizeof *m->slot_cond, 0, m->max_slots, pg);
+        discard_slice(m->slot_xa, sizeof *m->slot_xa, 0, m->max_slots, pg);
+        discard_slice(m->slot_xpa, sizeof *m->slot_xpa, 0, m->max_slots, pg);
+        discard_slice(m->xnext, sizeof *m->xnext, 0, m->max_slots, pg);
     }
 }
 
@@ -282,7 +306,18 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = kva, .pa = pa, .flags = flags, .gen = gen, .ram = (uint8_t)(ram - m->ram + 1), .pg = (uint32_t)pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST),
                   .shared = (uint32_t)hv_share_ok(ram, va, pa, flags)};
-    nb.keep = (flags & HV_BLOCK_EL1) && m->keep_end > m->keep_base; /* the kernel's code: the keep area */
+    int hot_sr = 0;
+    if (!(flags & HV_BLOCK_EL1) && va >= 0x180000000ull && va < 0x400000000ull && m->keep_end > m->keep_base) {
+        uint32_t hs = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
+        uint64_t bit = 1ull << (hs & 63);
+        if (__atomic_fetch_or(&seen_sr[hs >> 6], bit, __ATOMIC_RELAXED) & bit) {
+            size_t kcap = m->keep_end - m->keep_base;
+            uint32_t kslots_cap = m->max_slots - m->nseg * m->seg_slots;
+            if (m->keep_used < (kcap / 100) * 68 && m->nkslots < (uint32_t)((uint64_t)kslots_cap * 68 / 100))
+                hot_sr = 1;
+        }
+    }
+    nb.keep = ((flags & HV_BLOCK_EL1) || hot_sr) && m->keep_end > m->keep_base; /* kernel + hot dyld shared cache */
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     if (hv_translate_emit(m, &nb, code, avail) != 0) {
         want = 1;
@@ -945,7 +980,9 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
-    __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(slot, &expected, (uint64_t)(uintptr_t)b->code, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
     /* And the stub's B, when the target is in its range: a direct branch, no load. */
     uint32_t *site = hv_jit_at(m, m->slot_site[idx]);
     int64_t off = site ? b->code - site : 0;

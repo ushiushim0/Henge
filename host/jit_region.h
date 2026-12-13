@@ -21,12 +21,14 @@ typedef struct HvJitRegion {
     size_t used;        /* in instructions */
     size_t limit;       /* in instructions; 0: all of it (HV_JIT_CAP: a smaller cache in the same region, to compare) */
     int owned;          /* mapped here (closed here) rather than handed in */
+    int fd;             /* memfd on Linux/Android when split-mapped; -1 otherwise */
 } HvJitRegion;
 
 int hv_jit_region_open(HvJitRegion *region, size_t bytes);
 /* Use memory the host already has: rx executable, rw a writable alias of it (or rx itself on macOS MAP_JIT). */
 int hv_jit_region_attach(HvJitRegion *region, void *rx, void *rw, size_t bytes);
 void hv_jit_region_close(HvJitRegion *region);
+void hv_jit_region_discard(HvJitRegion *region, size_t word_off, size_t words);
 
 /* Copy `words` instructions to start (an executable address) and make them runnable. */
 void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t bytes);

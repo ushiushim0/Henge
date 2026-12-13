@@ -27,6 +27,8 @@
 
 uint64_t hv_android_cnt_mult = 1ull << 32;
 uint64_t hv_android_cnt_freq = 24000000;
+static unsigned long g_hwcap1, g_hwcap2;
+static uint64_t g_dczid = 4;
 
 /* Before main, and before any constructor that might read the clock (priority 101 runs first). */
 __attribute__((constructor(101))) static void hv_android_init(void) {
@@ -35,11 +37,63 @@ __attribute__((constructor(101))) static void hv_android_init(void) {
     if (f == 0) f = 19200000; /* firmware left it unset: what Qualcomm's timer runs at */
     hv_android_cnt_freq = f;
     hv_android_cnt_mult = (uint64_t)(((unsigned __int128)24000000 << 32) / f);
+    g_hwcap1 = getauxval(AT_HWCAP);
+    g_hwcap2 = getauxval(AT_HWCAP2);
+    __asm__ volatile("mrs %0, dczid_el0" : "=r"(g_dczid));
     /* Heap pointers carry a tag in their top byte on Android (TBI); the engine
        packs host pointers into words of its own, so it takes untagged ones. */
 #ifdef M_BIONIC_SET_HEAP_TAGGING_LEVEL
     mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE);
 #endif
+}
+
+static uint64_t mask_nibble(uint64_t v, int shift, int keep) {
+    return keep ? v : (v & ~(0xfull << shift));
+}
+
+void hv_android_id_regs(uint64_t *pfr0, uint64_t *isar0, uint64_t *isar1, uint64_t *dczid) {
+    unsigned long h1 = g_hwcap1 ? g_hwcap1 : getauxval(AT_HWCAP);
+    unsigned long h2 = g_hwcap2 ? g_hwcap2 : getauxval(AT_HWCAP2);
+    /* Start from Henge's safe translatable M1 feature subset and clear anything the host lacks. */
+    uint64_t p0 = 0x1100000001110011ull;
+    uint64_t i0 = 0x0011100110212120ull;
+    uint64_t i1 = 0x0000001110211011ull;
+    if ((h1 & (HWCAP_FPHP | HWCAP_ASIMDHP)) != (HWCAP_FPHP | HWCAP_ASIMDHP)) {
+        p0 = mask_nibble(p0, 16, 0); /* FP = 0 (no FP16) */
+        p0 = mask_nibble(p0, 20, 0); /* AdvSIMD = 0 (no FP16) */
+    }
+    i0 = mask_nibble(i0, 4, (h1 & (HWCAP_AES | HWCAP_PMULL)) == (HWCAP_AES | HWCAP_PMULL));
+    i0 = mask_nibble(i0, 8, (h1 & HWCAP_SHA1) != 0);
+    if (!(h1 & HWCAP_SHA512)) i0 = (h1 & HWCAP_SHA2) ? ((i0 & ~(0xfull << 12)) | (1ull << 12)) : mask_nibble(i0, 12, 0);
+    i0 = mask_nibble(i0, 16, (h1 & HWCAP_CRC32) != 0);
+    i0 = mask_nibble(i0, 20, (h1 & HWCAP_ATOMICS) != 0);
+    i0 = mask_nibble(i0, 28, (h1 & HWCAP_ASIMDRDM) != 0);
+    i0 = mask_nibble(i0, 32, (h1 & HWCAP_SHA3) != 0);
+    i0 = mask_nibble(i0, 44, (h1 & HWCAP_ASIMDDP) != 0);
+    i0 = mask_nibble(i0, 48, (h1 & HWCAP_ASIMDFHM) != 0);
+    i0 = mask_nibble(i0, 52, (h1 & HWCAP_FLAGM) != 0);
+
+    i1 = mask_nibble(i1, 0, (h1 & HWCAP_DCPOP) != 0);
+    i1 = mask_nibble(i1, 12, (h1 & HWCAP_JSCVT) != 0);
+    i1 = mask_nibble(i1, 16, (h1 & HWCAP_FCMA) != 0);
+    if (!(h1 & HWCAP_ILRCPC)) i1 = (h1 & HWCAP_LRCPC) ? ((i1 & ~(0xfull << 20)) | (1ull << 20)) : mask_nibble(i1, 20, 0);
+    i1 = mask_nibble(i1, 32, (h2 & HWCAP2_FRINT) != 0);
+    i1 = mask_nibble(i1, 36, (h1 & HWCAP_SB) != 0);
+
+    *pfr0 = p0;
+    *isar0 = i0;
+    *isar1 = i1;
+    *dczid = g_dczid & 0x1full;
+}
+
+int hv_android_has_atomics(void) {
+    unsigned long h1 = g_hwcap1 ? g_hwcap1 : getauxval(AT_HWCAP);
+    return (h1 & HWCAP_ATOMICS) != 0;
+}
+
+int hv_android_has_sb(void) {
+    unsigned long h1 = g_hwcap1 ? g_hwcap1 : getauxval(AT_HWCAP);
+    return (h1 & HWCAP_SB) != 0;
 }
 
 /* ---- The CPU: what the guest is told it has (core/sysreg.c's ID registers)

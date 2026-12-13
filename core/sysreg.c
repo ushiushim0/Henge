@@ -8,6 +8,9 @@
 #include "machine.h"
 #include "memop.h"
 #include "mmu.h"
+#ifdef __ANDROID__
+#include "android_host.h"
+#endif
 #include <stdlib.h>
 
 /* System registers are named by op0:op1:CRn:CRm:op2, which is bits 20..5 of MRS/MSR. */
@@ -69,7 +72,6 @@ static int el0_allowed(HvCpu *cpu, uint32_t reg, int write) {
 
 /* Returns 0 and sets *v, or -1 if the register does not exist. */
 static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
-    uint64_t now = counter();
     HvMachine *m = cpu->m;
     switch (reg) {
     case R(3, 3, 4, 2, 0): *v = cpu->nzcv & 0xf0000000; return 0;
@@ -116,14 +118,46 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 0, 0, 0): *v = MIDR; return 0;
     case R(3, 0, 0, 0, 5): *v = cpu->mpidr; return 0;
     case R(3, 0, 0, 0, 6): *v = 0; return 0;                             /* REVIDR */
-    case R(3, 0, 0, 4, 0): *v = ID_AA64PFR0; return 0;
+    case R(3, 0, 0, 4, 0): {
+#ifdef __ANDROID__
+        uint64_t pfr0, isar0, isar1, dczid;
+        hv_android_id_regs(&pfr0, &isar0, &isar1, &dczid);
+        *v = pfr0;
+#else
+        *v = ID_AA64PFR0;
+#endif
+        return 0;
+    }
     case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0; return 0;
-    case R(3, 0, 0, 6, 0): *v = ID_AA64ISAR0; return 0;
-    case R(3, 0, 0, 6, 1): *v = ID_AA64ISAR1; return 0;
+    case R(3, 0, 0, 6, 0): {
+#ifdef __ANDROID__
+        uint64_t pfr0, isar0, isar1, dczid;
+        hv_android_id_regs(&pfr0, &isar0, &isar1, &dczid);
+        *v = isar0;
+#else
+        *v = ID_AA64ISAR0;
+#endif
+        return 0;
+    }
+    case R(3, 0, 0, 6, 1): {
+#ifdef __ANDROID__
+        uint64_t pfr0, isar0, isar1, dczid;
+        hv_android_id_regs(&pfr0, &isar0, &isar1, &dczid);
+        *v = isar1;
+#else
+        *v = ID_AA64ISAR1;
+#endif
+        return 0;
+    }
     case R(3, 0, 0, 7, 0): *v = ID_AA64MMFR0; return 0;
     case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1; return 0;
     case R(3, 3, 0, 0, 1): *v = CTR_EL0; return 0;
-    case R(3, 3, 0, 0, 7): *v = 4; return 0;                             /* DCZID: 64-byte DC ZVA */
+    case R(3, 3, 0, 0, 7): {
+        /* DCZID: 64-byte DC ZVA, whatever the host's block. Translated code runs DC ZVA natively only when the
+           host's block is 64 bytes too (translate.c host_zva_is_64); otherwise the SYS helper zeroes 64 bytes. */
+        *v = 4;
+        return 0;
+    }
     case R(3, 1, 0, 0, 1): *v = CLIDR; return 0;
     case R(3, 1, 0, 0, 7): *v = 0; return 0;                             /* AIDR */
     case R(3, 1, 0, 0, 0):                                               /* CCSIDR for CSSELR's level */
@@ -132,13 +166,13 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
 
     /* Generic timer */
     case R(3, 3, 14, 0, 0): *v = CNTFRQ; return 0;
-    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): *v = now; return 0;
-    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): *v = now - cpu->cntvoff; return 0;
-    case R(3, 3, 14, 2, 0): *v = (uint32_t)(cpu->cntp_cval - now); return 0;
-    case R(3, 3, 14, 2, 1): *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, now); return 0;
+    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): *v = counter(); return 0;
+    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): *v = counter() - cpu->cntvoff; return 0;
+    case R(3, 3, 14, 2, 0): *v = (uint32_t)(cpu->cntp_cval - counter()); return 0;
+    case R(3, 3, 14, 2, 1): *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, counter()); return 0;
     case R(3, 3, 14, 2, 2): *v = cpu->cntp_cval; return 0;
-    case R(3, 3, 14, 3, 0): *v = (uint32_t)(cpu->cntv_cval - (now - cpu->cntvoff)); return 0;
-    case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, now - cpu->cntvoff); return 0;
+    case R(3, 3, 14, 3, 0): *v = (uint32_t)(cpu->cntv_cval - (counter() - cpu->cntvoff)); return 0;
+    case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, counter() - cpu->cntvoff); return 0;
     case R(3, 3, 14, 3, 2): *v = cpu->cntv_cval; return 0;
     }
     /* GIC CPU interface (ICC_*_EL1): CRn 12, CRm 8..12, and ICC_PMR_EL1. */
@@ -248,8 +282,10 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
     default: goto other;
     }
     /* Timer outputs follow their registers at once, as in hardware: a masked
-       timer must drop its line before the handler's EOI. */
-    if (m->tick) m->tick(m, cpu);
+       timer must drop its line before the handler's EOI. Updating only the
+       GIC timer line avoids acquiring dev_mu and polling all devices on CPU 0. */
+    if (m->timer_tick) m->timer_tick(m, cpu);
+    else if (m->tick) m->tick(m, cpu);
     return 0;
 other:
     /* PAuth key registers (CRn 2, CRm 1..3): kept, never used, since signing is a no-op. */
@@ -394,11 +430,11 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         /* HV_SWITCH_FLUSH=2: one in 32 is checked first (hv_tlb_check_all, too slow for all of macOS 27's ~800/s) and done
            if any entry kept no longer matches the page tables. */
         /* HV_SWITCH_FLUSH=3: under emulation the same flush often comes later than 20 us (the phone: 30-100/s at
-           20-200 us, each emptying every TLB and branch cache of the CPU): up to 200 us it is left out too, if it is at
+           20-1000 us, each emptying every TLB and branch cache of the CPU): up to 1 ms it is left out too, if it is at
            a PC already seen within 20 us of a TTBR0 change, i.e. the same instruction in xnu's switch path. */
         static _Thread_local uint32_t nth;
         int late = 0;
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch >= 480 && since_switch < 4800) {
+        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch >= 480 && since_switch < 24000) {
             for (int i = 0; i < 4; i++)
                 if (__atomic_load_n(&cpu->m->switch_flush_pc[i], __ATOMIC_RELAXED) == pc) late = 1;
         }

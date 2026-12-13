@@ -256,6 +256,10 @@ static uint64_t tick(HvMachine *m, HvCpu *cpu) {
     return deadline;
 }
 
+static void timer_tick(HvMachine *m, HvCpu *cpu) {
+    hv_timer_update(((HvVmapple *)m->tick_opaque)->gic, cpu);
+}
+
 int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size, HvDisk *root, HvDisk *aux,
                       const HvCfgParams *cfg, const uint8_t mac[6]) {
     memset(b, 0, sizeof *b);
@@ -353,6 +357,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     }
 
     m->tick = tick;
+    m->timer_tick = timer_tick;
     m->tick_opaque = b;
     cpu->m = m;
     return 0;
