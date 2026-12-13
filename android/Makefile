@@ -43,7 +43,7 @@ DEV = $(B)/devices/pvg_lite.o $(B)/devices/gicv3.o $(B)/devices/timer.o $(B)/dev
       $(B)/devices/virtio_net.o $(B)/devices/virtio_input.o $(B)/devices/virtio_snd.o $(B)/devices/virtio_usb.o \
       $(B)/devices/virtio_balloon.o $(B)/devices/xhci.o $(B)/devices/vmapple.o $(B)/devices/aes.o $(B)/devices/pl061.o \
       $(B)/android/host/pvg_capture.o $(B)/android/host/debug.o
-VM = $(B)/host/vm.o $(B)/host/usb_host.o $(B)/android/host/audio_android.o
+VM = $(B)/host/vm.o $(B)/host/usb_host.o $(B)/android/host/audio_android.o $(B)/android/host/adpf.o
 # The guest's network: NET=1 (the default) is user-mode NAT through libslirp (host/net_slirp.c, as on
 # the Mac and iOS), built from android/third_party/libslirp with a small stand-in for the part of GLib
 # it uses (android/third_party/glib-shim), and the guest's DNS through Android's resolver

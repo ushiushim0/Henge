@@ -1,3 +1,6 @@
+#ifdef __ANDROID__
+#include "../android/host/adpf.h"
+#endif
 #include "vm.h"
 #include "pvg_lite.h"
 
@@ -316,6 +319,9 @@ void hv_vm_prepare_cpu_thread(void) {
 /* iOS parks default-QoS threads on efficiency cores readily; the guest's CPUs are what the user waits on. */
 void hv_vm_cpu_qos(void) {
     hv_vm_prepare_cpu_thread();
+#ifdef __ANDROID__
+    hv_adpf_add_self(); /* the performance hint session's (android/host/adpf.c) */
+#endif
     /* HV_QOS=ui|init|default (testing): the class the guest's CPUs run at. */
     const char *q = getenv("HV_QOS");
 #if TARGET_OS_IPHONE
@@ -364,6 +370,9 @@ void hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     pthread_t t;
+#ifdef __ANDROID__
+    hv_adpf_start();
+#endif
     if (cpu0) pthread_create(&t, &attr, cpu0_thread, NULL);
     for (int i = 1; i < ncpus; i++) pthread_create(&t, &attr, secondary_thread, &cpus[i]);
     pthread_create(&t, NULL, kicker_thread, NULL);

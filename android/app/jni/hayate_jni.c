@@ -1,6 +1,7 @@
 /* The Hayate app's way into Henge's engine (libhayate.so): dev.hayate.android.Native's calls, as
    crates/hayate-android implemented them for Hayate's own engine, on Henge's CPU core and devices
    with Hayate's GPU replayer (hayate-pvg, linked in as the pvg-vk library). One Mac per process. */
+#include "adpf.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -305,7 +306,9 @@ JNIEXPORT void JNICALL Java_dev_hayate_android_Native_setEnv(JNIEnv *env, jclass
 JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_knob(JNIEnv *env, jclass cls, jstring jname, jint value) {
     (void)cls;
     const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
-    int r = name ? hv_knob_set(hv_vm_machine(), name, value) : 0;
+    int r = 0;
+    if (name && !strcmp(name, "HV_ADPF")) hv_adpf_set(value), r = 1; /* not the translator's: nothing to flush */
+    else if (name) r = hv_knob_set(hv_vm_machine(), name, value);
     if (name) {
         fprintf(stderr, "hayate: knob %s=%d %s\n", name, (int)value, r ? "set" : "unknown");
         (*env)->ReleaseStringUTFChars(env, jname, name);
