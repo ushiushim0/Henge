@@ -1093,6 +1093,13 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */
     if (!hv_ijc_fill_checked(cpu, b, va)) return 0;
     if (b->shared) cpu->vdelta = (int64_t)(va - b->va); /* what its cached entry does from the tag */
+    /* Another CPU may have just written the block: this core must not run what it fetched before, so an isb, unless
+       it made the block itself (its cache maintenance ended in one) or has been through one since the block was
+       published (code_seq read first, as before hv_enter). The thunks jump straight to it. */
+    if (b->maker != cpu->index + 1 && (int32_t)(b->seq - cpu->isb_seq) > 0) {
+        cpu->isb_seq = __atomic_load_n(&cpu->m->code_seq, __ATOMIC_ACQUIRE);
+        __asm__ volatile("isb" ::: "memory");
+    }
     return b->code;
 }
 

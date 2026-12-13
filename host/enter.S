@@ -335,8 +335,7 @@ _hv_ijc_thunk:
     ldp x16, x17, [x28, #128]
     ldr x7, [x28, #0x130]
     ldr x30, [x28, #240]
-    cbz x6, 1f
-    isb                           // a block found in the hash may be one another CPU just wrote
+    cbz x6, 1f                    // (hv_ijc_resolve made the isb a block another CPU just wrote needs)
     ret x6
 1:  ldr x15, [x28, #CPU_REFILL_RET]
     add x15, x15, #4
@@ -422,8 +421,7 @@ _hv_xjump_thunk:
     ldp x16, x17, [x28, #128]
     ldr x30, [x28, #240]
     ldr x7, [x28, #CPU_REFILL_RET]
-    cbz x6, 3f
-    isb                           // as in hv_ijc_thunk
+    cbz x6, 3f                    // (the isb: as in hv_ijc_thunk)
     br x6
 3:  stp x0, x1, [x28]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
     ldr x0, [x7, #8]

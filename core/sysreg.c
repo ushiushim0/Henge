@@ -13,6 +13,45 @@
 #endif
 #include <stdlib.h>
 
+/* HV_STATS: this CPU thread's last TLBI all here that was done, for done_pc[].then_switch. */
+static _Thread_local int hv_flush_done_slot = -1;
+static _Thread_local uint64_t hv_flush_done_at;
+
+/* switch_flush_pc: kernel PCs (top 16 bits all ones, so the low 48 say it) with a count in the top 16 bits. */
+#define SWITCH_PC_MASK ((1ull << 48) - 1)
+static uint32_t hv_switch_pc_count(HvMachine *m, uint64_t pc) {
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = __atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED);
+        if (v && (v & SWITCH_PC_MASK) == (pc & SWITCH_PC_MASK)) return (uint32_t)(v >> 48);
+    }
+    return 0;
+}
+
+/* Count a kernel TLBI VMALLE1 at pc within 20 us after a TTBR0 change. iBoot's and the kernel's own early ones (not kernel VAs,
+   or rare) must not take the places: a place seen fewer than 4 times goes to a new PC when all 8 are taken. A count
+   lost to a race only delays the PC. */
+static void hv_switch_pc_note(HvMachine *m, uint64_t pc) {
+    if ((pc >> 48) != 0xffff) return;
+    uint64_t key = pc & SWITCH_PC_MASK;
+    int low = -1;
+    uint64_t lowv = ~0ull;
+    for (int i = 0; i < 8; i++) {
+        uint64_t v = __atomic_load_n(&m->switch_flush_pc[i], __ATOMIC_RELAXED);
+        if (v && (v & SWITCH_PC_MASK) == key) {
+            if ((v >> 48) < 0xffff)
+                __atomic_compare_exchange_n(&m->switch_flush_pc[i], &v, v + (1ull << 48), 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            return;
+        }
+        if (!v) {
+            __atomic_compare_exchange_n(&m->switch_flush_pc[i], &v, key | 1ull << 48, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            return;
+        }
+        if ((v >> 48) < (lowv >> 48)) low = i, lowv = v;
+    }
+    if (low >= 0 && (lowv >> 48) < 4)
+        __atomic_compare_exchange_n(&m->switch_flush_pc[low], &lowv, key | 1ull << 48, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
 /* System registers are named by op0:op1:CRn:CRm:op2, which is bits 20..5 of MRS/MSR. */
 #define R(op0, op1, crn, crm, op2) ((op0) << 14 | (op1) << 11 | (crn) << 7 | (crm) << 3 | (op2))
 
@@ -235,6 +274,9 @@ static int write_reg(HvCpu *cpu, uint32_t reg, uint64_t v) {
         uint64_t old = cpu->ttbr0_el1;
         cpu->ttbr0_el1 = v;
         if (old != v) cpu->ttbr0_changed_at = mach_absolute_time();
+        if (cpu->m->stats_interval && hv_flush_done_slot >= 0 && cpu->ttbr0_changed_at - hv_flush_done_at < 480)
+            __atomic_add_fetch(&cpu->m->stats.done_pc[hv_flush_done_slot].then_switch, 1, __ATOMIC_RELAXED);
+        hv_flush_done_slot = -1;
         hv_tlb_switch_user(cpu, old, v);
         hv_ijc_switch(cpu);
         return 0;
@@ -432,24 +474,38 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         /* HV_SWITCH_FLUSH=3: under emulation the same flush often comes later than 20 us (the phone: 30-100/s at
            20-1000 us, each emptying every TLB and branch cache of the CPU): up to 1 ms it is left out too, if it is at
            a PC already seen within 20 us of a TTBR0 change, i.e. the same instruction in xnu's switch path. */
+        /* HV_SWITCH_FLUSH=4 (trying out; 3 is the default): the same instruction also runs right before a TTBR0 change, or more than
+           1 ms after one (macOS 26 on the phone: 100-200/s done at its PC, about half followed by the switch within
+           20 us, beside 350-800/s left out in the order above). So once a PC has been seen 16 times within 20 us after
+           a TTBR0 change, a flush there is left out whenever it comes, as above (one in 32 checked first). Only
+           kernel PCs are counted (iBoot's took all the places before, and 3 never left out a late one). */
         static _Thread_local uint32_t nth;
-        int late = 0;
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch >= 480 && since_switch < 24000) {
-            for (int i = 0; i < 4; i++)
-                if (__atomic_load_n(&cpu->m->switch_flush_pc[i], __ATOMIC_RELAXED) == pc) late = 1;
+        int knob = hv_knob[HV_K_SWITCHFLUSH];
+        uint32_t seen = 0;
+        if (crm == 7 && knob >= 3) {
+            if (since_switch < 480) hv_switch_pc_note(cpu->m, pc);
+            seen = hv_switch_pc_count(cpu->m, pc);
         }
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] >= 3 && since_switch < 480) {
-            int known = 0;
-            for (int i = 0; i < 4 && !known; i++) {
-                uint64_t have = __atomic_load_n(&cpu->m->switch_flush_pc[i], __ATOMIC_RELAXED), zero = 0;
-                if (have == pc) known = 1;
-                else if (!have && __atomic_compare_exchange_n(&cpu->m->switch_flush_pc[i], &zero, pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) known = 1;
-            }
-        }
-        if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] && (since_switch < 480 || late) &&
-            (hv_knob[HV_K_SWITCHFLUSH] < 2 || (nth++ & 31) || !hv_tlb_check_all(cpu))) {
-            if (cpu->m->stats_interval) cpu->m->stats.flush_skipped++, cpu->m->stats.flush_skipped_late += (uint64_t)late;
+        int late = knob >= 3 && seen && since_switch >= 480 && since_switch < 24000;
+        int switch_pc = knob >= 4 && seen >= 16;
+        if (crm == 7 && knob && (since_switch < 480 || late || switch_pc) &&
+            (knob < 2 || (nth++ & 31) || !hv_tlb_check_all(cpu))) {
+            if (cpu->m->stats_interval) cpu->m->stats.flush_skipped++, cpu->m->stats.flush_skipped_late += (uint64_t)(late || switch_pc);
             return;
+        }
+        if (crm == 7 && cpu->m->stats_interval && (pc >> 63)) { /* where the kernel's done come from, and whether a process switch follows */
+            int known = seen != 0;
+            hv_flush_done_slot = -1;
+            for (int i = 0; i < 8; i++) {
+                uint64_t *slot_pc = &cpu->m->stats.done_pc[i].pc, zero = 0;
+                if (*slot_pc == pc || (!*slot_pc && __atomic_compare_exchange_n(slot_pc, &zero, pc, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))) {
+                    __atomic_add_fetch(&cpu->m->stats.done_pc[i].n, 1, __ATOMIC_RELAXED);
+                    if (known) __atomic_add_fetch(&cpu->m->stats.done_pc[i].known, 1, __ATOMIC_RELAXED);
+                    hv_flush_done_slot = i;
+                    break;
+                }
+            }
+            hv_flush_done_at = mach_absolute_time();
         }
         if (crm == 7 && cpu->m->stats_interval) {
             uint64_t dt = since_switch;

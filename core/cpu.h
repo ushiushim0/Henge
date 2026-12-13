@@ -169,6 +169,8 @@ typedef struct HvCpu {
     int halted;              /* SYSTEM_OFF / SYSTEM_RESET / guest panic: the machine stops */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+    uint32_t isb_seq;        /* m->code_seq read before this CPU's last ISB on entering translated code: a block
+                                published up to then needs no other (hv_ijc_resolve) */
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

@@ -382,6 +382,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         seen_pa[hq >> 6] |= 1ull << (hq & 63);
     }
     m->nblocks++;
+    b->seq = __atomic_add_fetch(&m->code_seq, 1, __ATOMIC_RELEASE);
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);
@@ -821,6 +822,11 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(flush_after_switch[0]), RATE(flush_after_switch[1]), RATE(flush_after_switch[2]), RATE(flush_after_switch[3]), RATE(flush_skipped),
                 RATE(flush_skipped_late));
         for (int i = 0; i < 8 && s->flush_pc[i].pc; i++) fprintf(stderr, " %llx x%llu", (unsigned long long)s->flush_pc[i].pc, (unsigned long long)s->flush_pc[i].n);
+        fprintf(stderr, "\n");
+        fprintf(stderr, "  TLBI all here done, by PC (total, then a TTBR0 change within 20 us, at a switch PC):");
+        for (int i = 0; i < 8 && s->done_pc[i].pc; i++)
+            fprintf(stderr, " %llx %llu/%llu/%llu", (unsigned long long)s->done_pc[i].pc, (unsigned long long)s->done_pc[i].n,
+                    (unsigned long long)s->done_pc[i].then_switch, (unsigned long long)s->done_pc[i].known);
         fprintf(stderr, "\n");
         if (s->flush_checked)
             fprintf(stderr, "  switch-flush checks/s: %.0f, entries walked %.0f, found out of date %.0f (flushed), access flag only %.0f\n",
@@ -1302,6 +1308,7 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.used || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
         if (b->shared) cpu->vdelta = (int64_t)(cpu->pc - b->va);
+        cpu->isb_seq = __atomic_load_n(&m->code_seq, __ATOMIC_ACQUIRE); /* hv_enter's isb comes after */
         hv_enter(cpu, b->code);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
