@@ -449,8 +449,8 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     uint64_t *slot = &e->m->slots[slot_index];
     *slot = 0;
-    e->m->slot_site[slot_index] = NULL; /* until placed: what it held is a dropped block's */
-    e->m->slot_cond[slot_index] = NULL;
+    e->m->slot_site[slot_index] = 0; /* until placed: what it held is a dropped block's */
+    e->m->slot_cond[slot_index] = 0;
     e->m->slot_xa[slot_index] = xa;
     e->m->slot_xpa[slot_index] = 0;
     uint32_t to_exit = ~0u;
@@ -2271,12 +2271,12 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     hv_jit_finish(&m->jit, dst, e->nhot);
     b->code = dst;
-    b->ventry = e->shared ? (e->flat ? dst : cold) + e->ventry_at : NULL;
+    b->ventry = e->shared ? hv_jit_off(m, (e->flat ? dst : cold) + e->ventry_at) : 0;
     if (hv_knob[HV_K_PERFMAP]) perfmap_note(m, b, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold);
     for (uint32_t k = 0; k < e->nsite; k++) {
-        m->slot_site[e->site[k].slot] = (e->site[k].cold ? cold : dst) + e->site[k].at;
-        m->slot_stub[e->site[k].slot] = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub;
-        m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? dst + e->site[k].cond_at : NULL;
+        m->slot_site[e->site[k].slot] = hv_jit_off(m, (e->site[k].cold ? cold : dst) + e->site[k].at);
+        m->slot_stub[e->site[k].slot] = hv_jit_off(m, (e->site[k].stub_cold ? cold : dst) + e->site[k].stub);
+        m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? hv_jit_off(m, dst + e->site[k].cond_at) : 0;
     }
     return 0;
 }

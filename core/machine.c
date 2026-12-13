@@ -370,6 +370,10 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->host = host;
     r->readonly = readonly;
     size_t pages = (size + (1u << HV_TLB_PAGE_BITS) - 1) >> HV_TLB_PAGE_BITS;
+    if (pages >= HV_XPA_PAGES) { /* slot_xpa holds the page in 28 bits */
+        m->nram--;
+        return -1;
+    }
     r->pages_log2 = 0;
     while ((1ull << r->pages_log2) < pages) r->pages_log2++;
     /* A power of two, so translated code bounds-checks a page index with one shift (IC IVAU). */
@@ -426,7 +430,7 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        (whose next chain finds the new translation). Under the translation lock,
        as chaining them is: one that saw the old generation is done by now. */
     pthread_mutex_lock(&m->tr_mu);
-    uint64_t tpa = (r->pa + (pg << HV_TLB_PAGE_BITS)) | 1;
+    uint32_t tpa = hv_xpa_pack((uint32_t)(r - m->ram) + 1, pg);
     uint32_t next = r->xhead[pg];
     r->xhead[pg] = 0;
     while (next) {
@@ -436,9 +440,9 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         m->slot_xpa[idx] = 0;
         m->nxchained--;
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
-        uint32_t *site = m->slot_site[idx];
+        uint32_t *site = hv_jit_at(m, m->slot_site[idx]);
         if (site) {
-            uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff); /* back to its stub */
+            uint32_t insn = 0x14000000u | (uint32_t)((hv_jit_at(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
             hv_jit_finish(&m->jit, site, 1);
         }

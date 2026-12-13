@@ -912,7 +912,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b, uint64_t va) {
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
     if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
     ent[0] = tag;
-    ent[1] = (uint64_t)(uintptr_t)(b->ventry ? b->ventry : b->code); /* a shared block's sets its slide from the tag */
+    ent[1] = (uint64_t)(uintptr_t)(b->ventry ? hv_jit_at(cpu->m, b->ventry) : b->code); /* a shared block's sets its slide from the tag */
     pcs->ijc_tables_used |= 1u << (b->flags & (HV_IJC_TABLES - 1));
     {   /* the page's hint: which piece has a target now */
         uint64_t key = ((va & ~(uint64_t)PAGE_MASK) ^ cpu->ijc_salt[kernel]) | 1, bit = 1ull << ((va >> 8) & 63);
@@ -959,7 +959,7 @@ static int tlb_maps_block(HvCpu *cpu, const HvBlock *b, uint64_t va) {
     const HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t page_va = va & ~(uint64_t)PAGE_MASK, page_pa = b->pa & ~(uint64_t)PAGE_MASK;
     return __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED) == hv_exec_key(page_va, e->addend) &&
-           (uint64_t)e->addend == (uint64_t)(uintptr_t)(b->ram->host + (page_pa - b->ram->pa)) - page_va;
+           (uint64_t)e->addend == (uint64_t)(uintptr_t)(hv_block_ram(cpu->m, b)->host + (page_pa - hv_block_ram(cpu->m, b)->pa)) - page_va;
 }
 
 /* The dispatcher caching a block it found for va: only while the TLB still
@@ -969,8 +969,8 @@ static int tlb_maps_block(HvCpu *cpu, const HvBlock *b, uint64_t va) {
    hv_invalidate_code), then check b is still current. Both read-modify-writes and the load are sequentially
    consistent, against the generation bump and the note's exchange there: either the change sees this note, or this
    sees the new generation and caches nothing. */
-static int ijc_note_page(const HvBlock *b, uint64_t va) {
-    HvRam *r = b->ram;
+static int ijc_note_page(const HvMachine *m, const HvBlock *b, uint64_t va) {
+    HvRam *r = hv_block_ram(m, b);
     if (!r || !r->ijc_va) return 1;
     uint64_t pg = (b->pa - r->pa) >> HV_TLB_PAGE_BITS, v = (va & ~(uint64_t)PAGE_MASK) | 2;
     uint64_t *slot = &r->ijc_va[pg];
@@ -1021,7 +1021,7 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b, uint64_t va) {
         hv_ijc_fill(cpu, b, va);
         return 1;
     }
-    if (!ijc_note_page(b, va)) return 0;
+    if (!ijc_note_page(cpu->m, b, va)) return 0;
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_SEQ_CST);
     int ok = tlb_maps_block(cpu, b, va);
     if (ok) hv_ijc_fill(cpu, b, va);

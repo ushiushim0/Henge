@@ -42,21 +42,25 @@ typedef struct HvMmio {
     int self_locked;     /* the device takes its own lock (the GIC): no device lock around it */
 } HvMmio;
 
+/* Millions of these live at once (Fold7 2026-12-13: ~3.4M in a 1280 MB region), so the fields are packed into
+   one cache line, from 96 bytes. */
 typedef struct HvBlock {
-    uint32_t jit_gen; /* full flushes when it was made */
     uint64_t va, pa;
-    uint32_t flags;      /* HV_BLOCK_* state the translation depends on */
-    uint32_t ninsns;
-    uint32_t gen;        /* page_gen of its page when translated */
-    struct HvRam *ram;   /* where its page lives, for a quick staleness check */
-    uint64_t pg;
     uint32_t *code;
     struct HvBlock *next;
-    uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
-    uint32_t shared;     /* HV_SHARE: va is the page's canonical VA; the code adds cpu->vdelta to the VAs it makes */
-    uint32_t *ventry;    /* shared: the entry that sets cpu->vdelta from the tag in host x15 (branch-cache hits) */
-    uint32_t keep;       /* in the keep area: no segment flush drops it (hv_flush_segment) */
+    uint32_t ventry;     /* shared: the entry that sets cpu->vdelta from the tag in host x15 (branch-cache hits), as
+                            hv_jit_off makes it (0: none) */
+    uint32_t jit_gen;    /* full flushes when it was made */
+    uint32_t flags;      /* HV_BLOCK_* state the translation depends on */
+    uint32_t gen;        /* page_gen of its page when translated */
+    uint32_t pg;         /* its page's index in its RAM */
+    uint16_t ninsns;     /* at most HV_MAX_BLOCK_INSNS */
+    uint8_t ram;         /* where its page lives (index + 1 in HvMachine.ram; 0: none, as in tests): hv_block_ram */
+    uint8_t maker;       /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    uint8_t shared;      /* HV_SHARE: va is the page's canonical VA; the code adds cpu->vdelta to the VAs it makes */
+    uint8_t keep;        /* in the keep area: no segment flush drops it (hv_flush_segment) */
 } HvBlock;
+_Static_assert(sizeof(HvBlock) <= 64, "HvBlock grew: millions of them are live");
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
@@ -253,15 +257,17 @@ typedef struct HvMachine {
     HvStats stats;
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
-    uint32_t **slot_site;    /* the B in each exit's stub that chaining rewrites to jump to the target */
-    uint32_t **slot_stub;    /* what that B goes to while it isn't chained */
-    uint32_t **slot_cond;    /* a conditional branch in a block's hot part that chaining may send straight to the target too */
+    /* Words of the JIT region, as hv_jit_off makes them (4 bytes an entry, not a pointer's 8: millions of slots). */
+    uint32_t *slot_site;     /* the B in each exit's stub that chaining rewrites to jump to the target */
+    uint32_t *slot_stub;     /* what that B goes to while it isn't chained */
+    uint32_t *slot_cond;     /* a conditional branch in a block's hot part that chaining may send straight to the target too */
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. Each target page's HvRam.xhead lists them, linked by xnext
+       (hv_xpa_pack: 0 = none) so that invalidating its code can unchain it. Each target page's HvRam.xhead lists them, linked by xnext
        (index + 1, 0 at the end); slot indices are never reused before a full flush, which empties the lists. */
-    uint64_t *slot_xa, *slot_xpa;
+    uint64_t *slot_xa;
+    uint32_t *slot_xpa;
     uint32_t *xnext, nxchained;
     uint32_t nslots;
     /* The JIT region: HV_SEGS segments filled in turn, then the keep area (the top HV_KEEP percent), for the
@@ -308,6 +314,32 @@ static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
 }
 
 /* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */
+/* A word of the JIT region as the slot arrays keep it: its index + 1 (0: none). */
+static inline uint32_t hv_jit_off(const HvMachine *m, const uint32_t *p) {
+    return p ? (uint32_t)(p - m->jit.base) + 1 : 0;
+}
+static inline uint32_t *hv_jit_at(const HvMachine *m, uint32_t off) {
+    return off ? m->jit.base + (off - 1) : NULL;
+}
+/* The RAM a block's page lives in. */
+static inline HvRam *hv_block_ram(const HvMachine *m, const HvBlock *b) {
+    return b->ram ? (HvRam *)&m->ram[b->ram - 1] : NULL;
+}
+/* A chained exit's target page (slot_xpa): its RAM (index + 1) in the top 4 bits, the page in that RAM below
+   (hv_machine_add_ram keeps a RAM under HV_XPA_PAGES pages). Never 0, which is "not chained". Not the physical
+   address: tests give RAM at host addresses, 48 bits and more. */
+#define HV_XPA_PAGES (1u << 28)
+_Static_assert(HV_MAX_RAM < 16, "slot_xpa holds a RAM index + 1 in 4 bits");
+static inline uint32_t hv_xpa_pack(uint32_t ram1, uint64_t pg) {
+    return ram1 << 28 | (uint32_t)pg;
+}
+static inline HvRam *hv_xpa_ram(HvMachine *m, uint32_t x) {
+    return &m->ram[(x >> 28) - 1];
+}
+static inline uint32_t hv_xpa_pg(uint32_t x) {
+    return x & (HV_XPA_PAGES - 1);
+}
+
 static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags, uint32_t gen) {
     for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
         if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
