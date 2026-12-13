@@ -36,6 +36,10 @@ static void knobs_init(void) {
     if (!getenv("HV_SHARE")) hv_knob[HV_K_SHARE] = 1;
     if (!getenv("HV_KEEP")) hv_knob[HV_K_KEEP] = 15; /* the kernel's code: 60-90 MB after a login (see hv_keep_layout) */
     if (!getenv("HV_SEGS")) hv_knob[HV_K_SEGS] = 8;
+    /* Accesses on one base register share one TLB check (see Group in translate.c). Off before: the plain copies make
+       code ~15% bigger and the region filled sooner; with segments that costs little, and on the phone (2026-12-13,
+       spawn bench) it ran 10-15% fewer instructions and ~10% faster. */
+    if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {

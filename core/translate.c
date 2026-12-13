@@ -2028,8 +2028,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
-    /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
-       plain copies make the code about 15% bigger, so the JIT region fills sooner). */
+    /* HV_GROUPS=1 (the default, see knobs_init): group accesses; a block whose groups do not fit is made plain. */
     if (hv_knob[HV_K_GROUPS] && translate_emit(m, b, code, avail, 0) == 0) return 0;
     return translate_emit(m, b, code, avail, 1);
 }
@@ -2194,6 +2193,11 @@ static void perfmap_note(HvMachine *m, const HvBlock *b, const uint32_t *hot, ui
     }
     if (f) fprintf(f, "%llx %x %llx %x %llx %x %x\n", (unsigned long long)(uintptr_t)hot, nhot, (unsigned long long)(uintptr_t)cold, ncold,
                    (unsigned long long)b->va, b->flags, __atomic_load_n(&m->jit_gen, __ATOMIC_RELAXED));
+    if (f && hv_knob[HV_K_PERFMAP] >= 3) { /* the hot part's words too, for looking at what translation makes */
+        fprintf(f, "H %llx", (unsigned long long)(uintptr_t)hot);
+        for (uint32_t i = 0; i < nhot && i < 512; i++) fprintf(f, " %08x", hot[i]);
+        fputc('\n', f);
+    }
     pthread_mutex_unlock(&mu);
 }
 
