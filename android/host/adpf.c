@@ -65,8 +65,11 @@ void hv_adpf_set(int on) {
 }
 
 static int gpu_thread(const char *comm) {
+    /* Persistent GPU pipeline threads only; exclude transient shader/handler threads (metal2vulkan-ha/pi)
+       whose creation/exit churn forces repeated ADPF setThreads Binder IPCs. */
     return !strncmp(comm, "hengevm.pvg", 11) || !strncmp(comm, "hengevm.display", 15) ||
-           !strncmp(comm, "hengevm.gpuwait", 15) || !strncmp(comm, "metal2vulkan-", 13);
+           !strncmp(comm, "hengevm.gpuwait", 15) || !strncmp(comm, "metal2vulkan-sc", 15) ||
+           !strncmp(comm, "metal2vulkan-qu", 15);
 }
 
 /* The threads to hint: the guest's CPUs first, then the GPU's. */
@@ -136,7 +139,7 @@ static void *adpf_thread(void *unused) {
             continue;
         }
         if (now >= next_scan) {
-            next_scan = now + 2000000000ll;
+            next_scan = now + (s && nwant > ncpu_tids ? 5000000000ll : 2000000000ll);
             int32_t found[MAX_TIDS];
             int n = scan(found);
             if (n > cap) n = cap;
@@ -145,8 +148,19 @@ static void *adpf_thread(void *unused) {
                 nwant = n;
                 int ok = 0;
                 while (nwant > 0 && !ok) {
-                    if (s && api.set_threads) ok = api.set_threads(s, want, (size_t)nwant) == 0;
-                    else {
+                    if (s && api.set_threads) {
+                        ok = api.set_threads(s, want, (size_t)nwant) == 0;
+                        if (!ok) {
+                            /* Re-scan once in case a transient metal2vulkan-* worker exited between scan and setThreads. */
+                            int n2 = scan(found);
+                            if (n2 > cap) n2 = cap;
+                            if (n2 > 0 && n2 != nwant) {
+                                memcpy(want, found, sizeof *found * (size_t)n2);
+                                nwant = n2;
+                                ok = api.set_threads(s, want, (size_t)nwant) == 0;
+                            }
+                        }
+                    } else {
                         if (s) api.close(s);
                         s = api.create(mgr, want, (size_t)nwant, PERIOD_NS * 3 / 4);
                         ok = s != NULL;
@@ -154,6 +168,7 @@ static void *adpf_thread(void *unused) {
                     if (!ok) cap = nwant = nwant / 2; /* refused: fewer threads, the CPUs' first */
                 }
                 if (ok) {
+                    if (nwant == cap && cap < MAX_TIDS) cap = MAX_TIDS;
                     memcpy(held, want, sizeof *want * (size_t)nwant);
                     nheld = nwant;
                     for (int i = 0; i < nheld; i++) last[i] = cpu_ns(held[i]);
@@ -171,7 +186,7 @@ static void *adpf_thread(void *unused) {
         for (int i = 0; i < nheld; i++) {
             int64_t c = cpu_ns(held[i]);
             if (c < 0) continue; /* gone: the next scan drops it */
-            if (c - last[i] > most) most = c - last[i];
+            if (last[i] >= 0 && c > last[i] && c - last[i] > most) most = c - last[i];
             last[i] = c;
         }
         if (most < 1000) most = 1000; /* a report must be positive */

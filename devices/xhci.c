@@ -98,6 +98,67 @@ static const uint8_t tab_config_desc[34] = {
 
 static const char *const tab_strings[] = {NULL, "HengeVM", "HengeVM Touch Screen", "1"};
 
+/* ---- the multi-touch digitizer (port 3: USB HID 1.11 Touch Screen, 10 parallel contacts,
+   64-byte input report ID 1 + 2-byte feature report ID 2 ContactCountMaximum) ---- */
+
+#define TOUCH_REPORT_LEN 64 /* 1 (ID) + 10*6 (fingers) + 2 (scanTime) + 1 (count) */
+#define TOUCH_HDR_LEN    8  /* UsagePage/Usage/Collection + ReportID */
+#define TOUCH_SLOT_LEN   75 /* bytes per TOUCH_FINGER_SLOT */
+
+#define TOUCH_FINGER_SLOT(w_lo, w_hi, h_lo, h_hi) \
+    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, /* Digitizers, Finger, Logical */ \
+    0x09, 0x42, 0x09, 0x32, 0x09, 0x47, /* TipSwitch, InRange, Confidence(TouchValid) */ \
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, \
+    0x95, 0x05, 0x81, 0x03,             /* 5-bit pad */ \
+    0x09, 0x51, 0x75, 0x08, 0x95, 0x01, 0x26, 0xff, 0x00, 0x81, 0x02, /* ContactID */ \
+    0x05, 0x01, 0x55, 0x0f, 0x65, 0x11, /* Generic Desktop, UnitExp -1, cm -> mm */ \
+    0x35, 0x00, 0x46, (w_lo), (w_hi), 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, \
+    0x09, 0x30, 0x81, 0x02,             /* X (0..32767 -> 0..w_mm) */ \
+    0x46, (h_lo), (h_hi), 0x09, 0x31, 0x81, 0x02, /* Y (0..32767 -> 0..h_mm) */ \
+    0x35, 0x00, 0x45, 0x00, 0x55, 0x00, 0x65, 0x00, /* Reset Physical & Unit globals */ \
+    0xc0
+
+static const uint8_t touch_report_desc[] = {
+    0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01, /* Digitizers, Touch Screen, Application */
+    0x85, 0x01,                         /* Report ID 1 (Input) */
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00), /* default 400 x 225 mm */
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    TOUCH_FINGER_SLOT(0x90, 0x01, 0xe1, 0x00),
+    0x05, 0x0d, 0x55, 0x0c, 0x66, 0x01, 0x10, /* UnitExp -4, SI Linear Time (s) -> 100 us */
+    0x15, 0x00, 0x27, 0xff, 0xff, 0x00, 0x00, 0x75, 0x10, 0x95, 0x01,
+    0x09, 0x56, 0x81, 0x02,             /* Relative Scan Time (uint16 LE) */
+    0x55, 0x00, 0x65, 0x00,
+    0x25, HV_XHCI_TOUCH_MAX, 0x75, 0x08, 0x95, 0x01,
+    0x09, 0x54, 0x81, 0x02,             /* Contact Count (uint8) */
+    0x85, 0x02,                         /* Report ID 2 (Feature) */
+    0x09, 0x55, 0x25, HV_XHCI_TOUCH_MAX, 0x75, 0x08, 0x95, 0x01,
+    0xb1, 0x02,                         /* Contact Count Maximum -> GET_REPORT(0x0302) = {0x02, 10} */
+    0xc0,
+};
+
+static const uint8_t touch_device_desc[18] = {
+    18, 1, 0x00, 0x02, 0, 0, 0, 64,
+    0x27, 0x06, 0x02, 0x00,             /* vendor 0x0627, product 0x0002 (distinct from tablet 0x0001) */
+    0x00, 0x01, 1, 2, 3, 1,
+};
+
+static const uint8_t touch_config_desc[34] = {
+    9, 2, 34, 0, 1, 1, 0, 0xa0, 50,
+    9, 4, 0, 0, 1, 3, 0, 0, 0,          /* interface 0: HID, no boot protocol */
+    9, 0x21, 0x11, 0x01, 0, 1, 0x22,
+    (uint8_t)(sizeof touch_report_desc & 0xff), (uint8_t)(sizeof touch_report_desc >> 8),
+    7, 5, 0x81, 3, TOUCH_REPORT_LEN, 0, 4, /* EP1 IN, interrupt, 64 bytes, every 4 ms */
+};
+
+static const char *const touch_strings[] = {NULL, "HengeVM", "HengeVM Multi-Touch Display", "1"};
+
 static const struct UsbDesc {
     const uint8_t *device, *config, *report;
     int report_len, input_len;
@@ -105,6 +166,7 @@ static const struct UsbDesc {
 } descs[HV_XHCI_DEVS] = {
     {device_desc, config_desc, report_desc, sizeof report_desc, 8, strings},
     {tab_device_desc, tab_config_desc, tab_report_desc, sizeof tab_report_desc, 7, tab_strings},
+    {touch_device_desc, touch_config_desc, touch_report_desc, sizeof touch_report_desc, TOUCH_REPORT_LEN, touch_strings},
 };
 
 static int xlog(void) {
@@ -234,6 +296,7 @@ static int control(HvXhci *x, int dev, const uint8_t setup[8], uint8_t *out, int
     const uint8_t *src = NULL;
     int len = 0;
     uint8_t tmp[64];
+    uint8_t patched_touch[sizeof touch_report_desc];
     if (type == 0x80 && req == 6) { /* GET_DESCRIPTOR (device) */
         uint8_t dt = value >> 8, idx = value & 0xff;
         if (dt == 1) src = u->device, len = 18;
@@ -253,8 +316,25 @@ static int control(HvXhci *x, int dev, const uint8_t setup[8], uint8_t *out, int
         } else
             return -1; /* no device qualifier: full speed only */
     } else if (type == 0x81 && req == 6) { /* GET_DESCRIPTOR (interface): HID, report */
-        if ((value >> 8) == 0x22) src = u->report, len = u->report_len;
-        else if ((value >> 8) == 0x21) src = u->config + 18, len = 9;
+        if ((value >> 8) == 0x22) {
+            if (dev == 2 && x->touch_w_mm > 0 && x->touch_h_mm > 0) {
+                memcpy(patched_touch, touch_report_desc, sizeof touch_report_desc);
+                uint16_t wm = x->touch_w_mm > 32767 ? 32767 : x->touch_w_mm;
+                uint16_t hm = x->touch_h_mm > 32767 ? 32767 : x->touch_h_mm;
+                for (int i = 0; i < HV_XHCI_TOUCH_MAX; i++) {
+                    size_t base = (size_t)TOUCH_HDR_LEN + (size_t)i * TOUCH_SLOT_LEN;
+                    if (base + 61 < sizeof patched_touch && patched_touch[base + 45] == 0x46 && patched_touch[base + 59] == 0x46) {
+                        patched_touch[base + 46] = (uint8_t)(wm & 0xff);
+                        patched_touch[base + 47] = (uint8_t)(wm >> 8);
+                        patched_touch[base + 60] = (uint8_t)(hm & 0xff);
+                        patched_touch[base + 61] = (uint8_t)(hm >> 8);
+                    }
+                }
+                src = patched_touch, len = (int)sizeof patched_touch;
+            } else {
+                src = u->report, len = u->report_len;
+            }
+        } else if ((value >> 8) == 0x21) src = u->config + 18, len = 9;
         else return -1;
     } else if (type == 0x80 && req == 0) { /* GET_STATUS */
         tmp[0] = 0, tmp[1] = 0;
@@ -272,7 +352,13 @@ static int control(HvXhci *x, int dev, const uint8_t setup[8], uint8_t *out, int
         tmp[0] = 0;
         src = tmp, len = 1;
     } else if (type == 0xa1 && req == 1) { /* GET_REPORT */
-        src = d->state, len = u->input_len;
+        if (dev == 2 && value == 0x0302) { /* Feature Report ID 2: ContactCountMaximum */
+            tmp[0] = 0x02;
+            tmp[1] = HV_XHCI_TOUCH_MAX;
+            src = tmp, len = 2;
+        } else {
+            src = d->state, len = u->input_len;
+        }
     } else if (type == 0xa1 && (req == 2 || req == 3)) { /* GET_IDLE, GET_PROTOCOL */
         tmp[0] = req == 3 ? 1 : 0;
         src = tmp, len = 1;
@@ -295,7 +381,7 @@ static void run_ep0(HvXhci *x, int dev) {
     HvXhciRing *r = &d->ep[1];
     uint32_t trb[4];
     uint64_t at;
-    uint8_t setup[8], reply[256];
+    uint8_t setup[8], reply[1024];
     int reply_len = 0, stalled = 0;
     while (ring_peek(x, r, trb, &at)) {
         int type = (trb[3] >> 10) & 0x3f;
@@ -580,6 +666,7 @@ static void reset(HvXhci *x) {
         d->configured = 0;
         memset(d->ep_running, 0, sizeof d->ep_running);
     }
+    x->dev[2].state[0] = 0x01; /* Report ID 1 */
     for (int p = 0; p < HV_XHCI_PORTS; p++)
         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)SPEED_FULL << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     update_irq(x);
@@ -800,6 +887,58 @@ void hv_xhci_tablet(HvXhci *x, uint16_t ax, uint16_t ay, uint8_t buttons, int8_t
     hv_machine_wake(x->m);
 }
 
+void hv_xhci_set_touch_size_mm(HvXhci *x, uint16_t w_mm, uint16_t h_mm) {
+    if (!x) return;
+    x->touch_w_mm = w_mm >= 10 ? (w_mm > 32767 ? 32767 : w_mm) : 400;
+    x->touch_h_mm = h_mm >= 10 ? (h_mm > 32767 ? 32767 : h_mm) : 225;
+}
+
+void hv_xhci_touch(HvXhci *x, const HvTouchPoint *pts, int count, uint16_t scan_time) {
+    if (!x) return;
+    if (count < 0) count = 0;
+    if (count > HV_XHCI_TOUCH_MAX) count = HV_XHCI_TOUCH_MAX;
+    uint8_t rep[TOUCH_REPORT_LEN];
+    memset(rep, 0, sizeof rep);
+    rep[0] = 0x01; /* Report ID 1 */
+    for (int i = 0; i < count; i++) {
+        uint16_t cx = pts[i].x > 32767 ? 32767 : pts[i].x;
+        uint16_t cy = pts[i].y > 32767 ? 32767 : pts[i].y;
+        uint8_t *slot = rep + 1 + i * 6;
+        slot[0] = pts[i].state & 7;
+        slot[1] = pts[i].id;
+        slot[2] = (uint8_t)(cx & 0xff);
+        slot[3] = (uint8_t)(cx >> 8);
+        slot[4] = (uint8_t)(cy & 0xff);
+        slot[5] = (uint8_t)(cy >> 8);
+    }
+    rep[61] = (uint8_t)(scan_time & 0xff);
+    rep[62] = (uint8_t)(scan_time >> 8);
+    rep[63] = (uint8_t)count;
+
+    pthread_mutex_lock(&x->mu);
+    struct HvXhciDev *d = &x->dev[2];
+    /* Only coalesce pure move frames where active contact IDs and tip/range bits are unchanged,
+       never coalescing a touch-down, touch-up, or cancel transition. */
+    int moves = (count > 0 && rep[63] == d->state[63]);
+    for (int i = 0; moves && i < count; i++) {
+        const uint8_t *ns = rep + 1 + i * 6;
+        const uint8_t *os = d->state + 1 + i * 6;
+        if (!(ns[0] & 1) || ns[0] != os[0] || ns[1] != os[1]) moves = 0;
+    }
+    memcpy(d->state, rep, TOUCH_REPORT_LEN);
+    if (moves && d->tail_moves && d->rhead != d->rtail)
+        memcpy(d->reports[(d->rtail - 1) % HV_XHCI_REPORTS], rep, TOUCH_REPORT_LEN);
+    else if (d->rtail - d->rhead < HV_XHCI_REPORTS) {
+        memcpy(d->reports[d->rtail++ % HV_XHCI_REPORTS], rep, TOUCH_REPORT_LEN);
+        d->tail_moves = moves;
+    } else {
+        memcpy(d->reports[(d->rtail - 1) % HV_XHCI_REPORTS], rep, TOUCH_REPORT_LEN);
+        d->tail_moves = 0;
+    }
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+}
+
 /* Linux input key codes to HID keyboard usages (the same table macOS's virtio
    keyboard driver uses), modifiers included. */
 static const uint8_t linux_to_hid[256] = {
@@ -834,6 +973,8 @@ void hv_xhci_poll(HvXhci *x) {
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     HvXhci *x = calloc(1, sizeof *x);
     x->m = m;
+    x->touch_w_mm = 400;
+    x->touch_h_mm = 225;
     pthread_mutex_init(&x->mu, NULL);
     /* QEMU's xHCI IDs. Class 0x0c0330 with revision 0: macOS's IOPCIClassMatch compares all 32 bits. */
     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000, 0x1af4, 0x1100);

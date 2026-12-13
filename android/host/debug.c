@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "android_host.h"
@@ -46,10 +47,22 @@ void hv_android_print_boot_args(FILE *out) {
    reaches the UART. This watches guest RAM for the boot_args iBoot hands the kernel and appends
    the words there, between iBoot writing it and the kernel reading it (iBoot still finishes the
    device tree in between). Nothing signed is touched: boot_args is iBoot's run-time handoff. */
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
 static void *boot_args_thread(void *arg) {
+    pthread_setname_np(pthread_self(), "hengevm.bootarg");
     const char *extra = arg;
     uint64_t hint = 0;
+    uint64_t start_ms = mono_ms(), patched_ms = 0;
     for (;;) {
+        if (hv_vm_gpu_frames() > 0) break;
+        uint64_t now = mono_ms();
+        if (patched_ms && now - patched_ms >= 15000) break;
+        if (now - start_ms >= 120000) break;
         uint64_t off = hint ? find_boot_args(hint) : ~0ull;
         if (off != hint) off = find_boot_args(0);
         if (off != ~0ull) {
@@ -63,11 +76,14 @@ static void *boot_args_thread(void *arg) {
                 snprintf(line, sizeof line, "%s%s%s", was, n ? " " : "", extra);
                 memcpy(cl, line, strlen(line) + 1);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (!patched_ms) patched_ms = now;
                 fprintf(stderr, "hengevm: kernel command line \"%s\" -> \"%s\" (boot_args at %llx)\n", was, line,
                         (unsigned long long)(VMAPPLE_MEM + off));
+            } else if (!patched_ms && strstr(cl, extra)) {
+                patched_ms = now;
             }
         }
-        usleep(500); /* a full scan of the first GB's page starts takes about as long */
+        usleep(hint ? 10000 : 2000);
     }
     return NULL;
 }

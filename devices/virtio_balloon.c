@@ -6,13 +6,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #ifdef __linux__
 #include <linux/falloc.h>
 #endif
 
 #define INFLATEQ 0
 #define DEFLATEQ 1
-#define HOST_PAGE 0x4000ull
+static uint64_t balloon_host_page(void) {
+    static uint64_t cached;
+    if (!cached) {
+        long p = sysconf(_SC_PAGESIZE);
+        cached = (p > 0 && (uint64_t)p > 0x4000ull) ? (uint64_t)p : 0x4000ull;
+    }
+    return cached;
+}
+#define HOST_PAGE (balloon_host_page())
 #define PFN_SHIFT 12 /* the protocol's page, whatever the guest's own is */
 #define CFG_NUM_PAGES 0
 #define CFG_ACTUAL 4

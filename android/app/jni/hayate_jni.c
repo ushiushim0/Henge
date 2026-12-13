@@ -2,6 +2,7 @@
    crates/hayate-android implemented them for Hayate's own engine, on Henge's CPU core and devices
    with Hayate's GPU replayer (hayate-pvg, linked in as the pvg-vk library). One Mac per process. */
 #include "adpf.h"
+#include "balloon_auto.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -78,43 +79,8 @@ static void *serial_thread(void *arg) {
     return NULL;
 }
 
-/* ---- the boot screen: what iBoot and the kernel draw, until the GPU's first frame ---- */
-
-static void draw_boot_screen(ANativeWindow *win, const HvBootDisplay *bd) {
-    const int W = (int)screen_w, H = (int)screen_h;
-    if (ANativeWindow_setBuffersGeometry(win, W, H, WINDOW_FORMAT_RGBA_8888) != 0) return;
-    ANativeWindow_Buffer buf;
-    if (ANativeWindow_lock(win, &buf, NULL) != 0) return;
-    double sx = (double)W / bd->width, sy = (double)H / bd->height, s = sx < sy ? sx : sy;
-    int dw = (int)(bd->width * s), dh = (int)(bd->height * s), x0 = (W - dw) / 2, y0 = (H - dh) / 2;
-    for (int y = 0; y < buf.height && y < H; y++) {
-        uint32_t *row = (uint32_t *)buf.bits + (size_t)y * buf.stride;
-        for (int x = 0; x < buf.width && x < W; x++) {
-            uint32_t px = 0xff000000u;
-            if (x >= x0 && x < x0 + dw && y >= y0 && y < y0 + dh) {
-                uint32_t gx = (uint32_t)((x - x0) / s), gy = (uint32_t)((y - y0) / s);
-                const uint8_t *g = bd->pixels + (size_t)gy * bd->stride + (size_t)gx * 4; /* BGRA */
-                px = 0xff000000u | (uint32_t)g[0] << 16 | (uint32_t)g[1] << 8 | g[2];
-            }
-            row[x] = px;
-        }
-    }
-    ANativeWindow_unlockAndPost(win);
-    boot_frames++;
-}
-
-static void *boot_screen_thread(void *unused) {
-    (void)unused;
-    while (state == RUNNING && hv_vm_gpu_frames() == 0) {
-        usleep(100000);
-        HvBootDisplay bd;
-        if (hv_vm_boot_display(&bd) != 0 || hv_vm_gpu_frames() != 0) continue;
-        pthread_mutex_lock(&window_lock);
-        if (window) draw_boot_screen(window, &bd);
-        pthread_mutex_unlock(&window_lock);
-    }
-    return NULL;
-}
+/* Early iBoot/kernel framebuffer is pulled directly into an Android ImageView from Java (`bootFrame`)
+   so `ANativeWindow` stays untouched by CPU locks until Vulkan swapchain attaches cleanly. */
 
 /* ---- start ---- */
 
@@ -193,10 +159,16 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
     /* Guest RAM as a memfd, which the GPU replayer maps again; its caches and scratch in the app's folders. */
     setenv("HV_RAM_FILE", "memfd", 1);
     set_default("HV_RAM_NO_PREFAULT", "1");
-    /* The JIT region: 768 MB fills and is flushed whole every 35-60 s after a login, and the minute after each
-       retranslates mostly code it had (Fold7 2026-12-10, same run: 6 full flushes in 347 s at 768 MB, 2 in 322 s at
-       1280, translations 46K -> 35K blocks/s). On a phone of 10 GB or more, 1280; HV_JIT_MB in the env extra wins. */
-    if ((double)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) >= 10e9) set_default("HV_JIT_MB", "1280");
+    set_default("HV_SWITCH_FLUSH", "3");
+    set_default("HV_SYNC_WAIT", "1");
+    set_default("HV_RANGE_DROP", "256");
+    set_default("HV_BALLOON", "1");
+    set_default("HV_BALLOON_AUTO", "1");
+    /* Keep the full 1280 MB JIT cache on 10 GB+ devices to minimize segment rotation stutters,
+       with 28% keep tier so both EL1 kernel (~95 MB) and hot dyld shared cache stay resident. */
+    double phys_bytes = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGESIZE);
+    set_default("HV_JIT_MB", phys_bytes >= 10e9 ? "1280" : phys_bytes >= 7e9 ? "768" : "512");
+    set_default("HV_KEEP", phys_bytes >= 10e9 ? "28" : "20");
     char p[1200];
     snprintf(p, sizeof p, "%s/../cache/hayate-tmp", files_dir);
     mkdir(p, 0755);
@@ -273,6 +245,11 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
         return -2;
     }
     hv_vm_machine()->chain = 1; /* translated blocks branch to each other */
+    if (hv_vm_board() && hv_vm_board()->usb) {
+        uint16_t tw = width_mm > 0 ? (uint16_t)width_mm : (uint16_t)((uint64_t)screen_w * 254 / 1600);
+        uint16_t th = height_mm > 0 ? (uint16_t)height_mm : (uint16_t)((uint64_t)screen_h * 254 / 1600);
+        hv_xhci_set_touch_size_mm(hv_vm_board()->usb, tw, th);
+    }
     fprintf(stderr, "hayate: Henge engine, %d CPUs, %d MB RAM, display %ux%u (%dx%d mm), ecid %llu, kernel command line + \"%s\"\n",
             cpus, ram_mb, screen_w, screen_h, width_mm, height_mm, (unsigned long long)ecid, boot_args);
     LOG("starting the Mac in %s (Henge engine, %d CPUs, %d MB)", dir, cpus, ram_mb);
@@ -280,8 +257,6 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
     state = RUNNING;
     hv_vm_start(1, on_machine_exit);
     hv_android_add_boot_args(boot_args[0] ? boot_args : getenv("HV_KERNEL_BOOT_ARGS"));
-    pthread_t t;
-    if (pthread_create(&t, NULL, boot_screen_thread, NULL) == 0) pthread_detach(t);
     return 0;
 }
 
@@ -383,6 +358,11 @@ JNIEXPORT void JNICALL Java_dev_hayate_android_Native_resizeDisplay(JNIEnv *env,
     if (py >= (int)screen_h) py = (int)screen_h - 1;
     pthread_mutex_unlock(&pointer_lock);
     HvVmapple *b = state == RUNNING ? hv_vm_board() : NULL;
+    if (b && b->usb) {
+        uint16_t tw = wmm > 0 ? (uint16_t)wmm : (uint16_t)((uint64_t)w * 254 / 1600);
+        uint16_t th = hmm > 0 ? (uint16_t)hmm : (uint16_t)((uint64_t)h * 254 / 1600);
+        hv_xhci_set_touch_size_mm(b->usb, tw, th);
+    }
     if (b && b->pvg) {
         hv_pvg_lite_resize(b->pvg, w, h, wmm, hmm);
     } else {
@@ -443,6 +423,43 @@ JNIEXPORT void JNICALL Java_dev_hayate_android_Native_wheel(JNIEnv *env, jclass 
     pthread_mutex_unlock(&pointer_lock);
 }
 
+JNIEXPORT void JNICALL Java_dev_hayate_android_Native_touchFrame(JNIEnv *env, jclass cls, jintArray jids, jintArray jxs,
+                                                                 jintArray jys, jintArray jstates, jint count) {
+    (void)cls;
+    HvXhci *u = usb();
+    if (!u || !jids || !jxs || !jys || !jstates) return;
+    if (count < 0) count = 0;
+    if (count > HV_XHCI_TOUCH_MAX) count = HV_XHCI_TOUCH_MAX;
+    jsize n_ids = (*env)->GetArrayLength(env, jids);
+    jsize n_xs = (*env)->GetArrayLength(env, jxs);
+    jsize n_ys = (*env)->GetArrayLength(env, jys);
+    jsize n_st = (*env)->GetArrayLength(env, jstates);
+    if (count > n_ids) count = n_ids;
+    if (count > n_xs) count = n_xs;
+    if (count > n_ys) count = n_ys;
+    if (count > n_st) count = n_st;
+    jint ids[HV_XHCI_TOUCH_MAX], xs[HV_XHCI_TOUCH_MAX], ys[HV_XHCI_TOUCH_MAX], states[HV_XHCI_TOUCH_MAX];
+    if (count > 0) {
+        (*env)->GetIntArrayRegion(env, jids, 0, count, ids);
+        (*env)->GetIntArrayRegion(env, jxs, 0, count, xs);
+        (*env)->GetIntArrayRegion(env, jys, 0, count, ys);
+        (*env)->GetIntArrayRegion(env, jstates, 0, count, states);
+    }
+    HvTouchPoint pts[HV_XHCI_TOUCH_MAX];
+    for (int i = 0; i < count; i++) {
+        pts[i].id = (uint8_t)(ids[i] & 0xff);
+        pts[i].state = (uint8_t)(states[i] & 7);
+        int cx = xs[i] < 0 ? 0 : xs[i] > 32767 ? 32767 : xs[i];
+        int cy = ys[i] < 0 ? 0 : ys[i] > 32767 ? 32767 : ys[i];
+        pts[i].x = (uint16_t)cx;
+        pts[i].y = (uint16_t)cy;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ticks_100us = (uint64_t)ts.tv_sec * 10000ull + (uint64_t)(ts.tv_nsec / 100000);
+    hv_xhci_touch(u, pts, count, (uint16_t)(ticks_100us & 0xffffu));
+}
+
 static void *power_release(void *unused) {
     (void)unused;
     usleep(200000);
@@ -470,6 +487,40 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_state(JNIEnv *env, jclass 
 JNIEXPORT jlong JNICALL Java_dev_hayate_android_Native_frames(JNIEnv *env, jclass cls) {
     (void)env, (void)cls;
     return state == NOT_STARTED ? 0 : (jlong)(boot_frames + hv_vm_gpu_frames());
+}
+
+JNIEXPORT jlong JNICALL Java_dev_hayate_android_Native_gpuFrames(JNIEnv *env, jclass cls) {
+    (void)env, (void)cls;
+    return state == NOT_STARTED ? 0 : (jlong)hv_vm_gpu_frames();
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_hayate_android_Native_bootFrame(JNIEnv *env, jclass cls, jintArray jwh, jobject jbuf) {
+    (void)cls;
+    if (state == NOT_STARTED || hv_vm_gpu_frames() > 0) return JNI_FALSE;
+    HvBootDisplay bd;
+    if (hv_vm_boot_display(&bd) != 0 || !bd.pixels || bd.width == 0 || bd.height == 0) return JNI_FALSE;
+    if (hv_vm_gpu_frames() > 0) return JNI_FALSE;
+    if (jwh && (*env)->GetArrayLength(env, jwh) >= 2) {
+        jint wh[2] = {(jint)bd.width, (jint)bd.height};
+        (*env)->SetIntArrayRegion(env, jwh, 0, 2, wh);
+    }
+    if (!jbuf) return JNI_TRUE;
+    uint8_t *dst = (uint8_t *)(*env)->GetDirectBufferAddress(env, jbuf);
+    jlong cap = (*env)->GetDirectBufferCapacity(env, jbuf);
+    jlong need = (jlong)bd.width * (jlong)bd.height * 4;
+    if (!dst || cap < need) return JNI_FALSE;
+    for (uint32_t y = 0; y < bd.height; y++) {
+        const uint8_t *src = bd.pixels + (size_t)y * bd.stride;
+        uint8_t *out = dst + (size_t)y * bd.width * 4;
+        for (uint32_t x = 0; x < bd.width; x++) {
+            out[x * 4 + 0] = src[x * 4 + 2];
+            out[x * 4 + 1] = src[x * 4 + 1];
+            out[x * 4 + 2] = src[x * 4 + 0];
+            out[x * 4 + 3] = 0xff;
+        }
+    }
+    boot_frames++;
+    return JNI_TRUE;
 }
 
 /* The serial console's last n lines. */
@@ -504,16 +555,22 @@ JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_console(JNIEnv *env, jc
 }
 
 /* Queries the system Vulkan physical device properties without linking libvulkan.so.
+ * Keeps libvulkan.so open once loaded to avoid OEM Vulkan driver teardown bugs on dlclose.
  * Returns "deviceName|vendorId|apiMajor.apiMinor.apiPatch|driverVersion" or "". */
 JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_gpuInfo(JNIEnv *env, jclass cls) {
     (void)cls;
     char out[512] = "";
-    void *lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    static void *cached_lib;
+    static pthread_mutex_t vk_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&vk_mu);
+    if (!cached_lib) cached_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    void *lib = cached_lib;
+    pthread_mutex_unlock(&vk_mu);
     if (!lib) return (*env)->NewStringUTF(env, "");
     typedef void (*PfnVoid)(void);
     typedef PfnVoid (*PfnGipa)(void *, const char *);
     PfnGipa gipa = (PfnGipa)dlsym(lib, "vkGetInstanceProcAddr");
-    if (!gipa) { dlclose(lib); return (*env)->NewStringUTF(env, ""); }
+    if (!gipa) return (*env)->NewStringUTF(env, "");
 
     typedef struct {
         uint32_t sType;
@@ -562,8 +619,12 @@ JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_gpuInfo(JNIEnv *env, jc
             if (destroyInst) destroyInst(inst, NULL);
         }
     }
-    dlclose(lib);
     return (*env)->NewStringUTF(env, out);
+}
+
+JNIEXPORT void JNICALL Java_dev_hayate_android_Native_trimMemory(JNIEnv *env, jclass cls, jint level) {
+    (void)env, (void)cls;
+    hv_balloon_auto_trim((int)level);
 }
 
 /* ---- A new Mac: its files, the boot ROM from Apple, and macOS restored on it (HomeActivity's New Mac) ---- */

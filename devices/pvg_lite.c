@@ -36,6 +36,7 @@
 #include <stdatomic.h>
 #include "pvg_lite.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,7 @@
 struct HvPvgLite {
     HvMachine *m;
     HvGic *gic;
+    pthread_mutex_t mu; /* serializes gfx/iosurface MMIO and polls without holding m->dev_mu */
     int gfx_irq, iosfc_irq;
     int log;
     uint32_t regs[0x1000 / 4]; /* +1000.. */
@@ -670,7 +672,7 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
                 if ((int32_t)(p->submitted[b[0]] - b[1]) < 0) {
                     if (++p->barrier_waits[ch] < 20000) { /* not written yet: this channel waits for a later poll */
                         p->barrier_retries++;
-                        p->chan_pending |= 1u << ch;
+                        __atomic_fetch_or(&p->chan_pending, 1u << ch, __ATOMIC_RELEASE);
                         blocked = 1;
                         break;
                     }
@@ -743,36 +745,32 @@ static void do_mapper(HvPvgLite *p) {
 
 /* Device work no doorbell took care of: a channel that had to wait for another one's work. */
 void hv_pvg_lite_poll(HvPvgLite *p) {
-    if (!p) return;
-    uint32_t chans = p->chan_pending;
+    if (!p || !__atomic_load_n(&p->chan_pending, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&p->mu);
+    uint32_t chans = __atomic_exchange_n(&p->chan_pending, 0, __ATOMIC_ACQ_REL);
     if (chans) {
-        p->chan_pending = 0;
         for (uint32_t ch = 1; ch < MAX_CHANNELS; ch++)
             if (chans & (1u << ch)) do_channel(p, ch);
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     }
+    pthread_mutex_unlock(&p->mu);
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
+    (void)size;
+    if (off == 0x1014) return __atomic_exchange_n(&p->disp_status, 0, __ATOMIC_ACQ_REL);
+    if (off == 0x1018) return __atomic_exchange_n(&p->status, 0, __ATOMIC_ACQ_REL);
+    if (off == 0x122c) return 1;
+    pthread_mutex_lock(&p->mu);
     uint64_t v = 0;
-    switch (off) {
-    case 0x100c:
+    if (off == 0x100c) {
         do_root(p); /* the driver spins on this waiting for ring space */
         v = p->root_rp;
-        break;
-    case 0x1014:
-        v = __atomic_exchange_n(&p->disp_status, 0, __ATOMIC_ACQ_REL);
-        break;
-    case 0x1018:
-        v = __atomic_exchange_n(&p->status, 0, __ATOMIC_ACQ_REL);
-        break;
-    case 0x122c: v = 1; break;
-    default:
-        if (off >= 0x1000 && off < 0x2000) v = p->regs[(off - 0x1000) / 4];
-        break;
+    } else if (off >= 0x1000 && off < 0x2000) {
+        v = p->regs[(off - 0x1000) / 4];
     }
-    (void)size;
+    pthread_mutex_unlock(&p->mu);
     return v;
 }
 
@@ -787,6 +785,7 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
         __atomic_fetch_and(&p->status, ~(uint32_t)v, __ATOMIC_ACQ_REL);
         return;
     }
+    pthread_mutex_lock(&p->mu);
     if (off >= 0x1000 && off < 0x2000) p->regs[(off - 0x1000) / 4] = (uint32_t)v;
     /* Doorbells are answered here, on the CPU that rang: no waiting for CPU 0 to come by. */
     if (off == 0x1008) {
@@ -795,9 +794,9 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     } else if (off == 0x1020 && v < MAX_CHANNELS) {
         do_channel(p, (uint32_t)v);
         /* a channel waiting for this one's work (a swap for its drawing) goes now, not at CPU 0's next tick */
-        uint32_t chans = p->chan_pending & ~(1u << v);
+        uint32_t chans = __atomic_load_n(&p->chan_pending, __ATOMIC_ACQUIRE) & ~(1u << v);
         if (chans) {
-            p->chan_pending &= ~chans;
+            __atomic_fetch_and(&p->chan_pending, ~chans, __ATOMIC_ACQ_REL);
             for (uint32_t ch = 1; ch < MAX_CHANNELS; ch++)
                 if (chans & (1u << ch)) do_channel(p, ch);
         }
@@ -805,25 +804,33 @@ static void gfx_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     } else if (p->log && off != 0x1020) {
         fprintf(stderr, "hengevm: pvg-lite: write +%llx = %llx\n", (unsigned long long)off, (unsigned long long)v);
     }
-    if (off == 0x1220 && p->metal) hv_pvg_metal_cursor_moved(p->metal); /* the display's doorbell: the pointer moved */
+    HvPvgMetal *metal = off == 0x1220 ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+    pthread_mutex_unlock(&p->mu);
+    if (metal) hv_pvg_metal_cursor_moved(metal); /* the display's doorbell: the pointer moved */
 }
 
 static uint64_t iosfc_read(void *opaque, uint64_t off, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
     if (off == 0x1028) return 1;
-    return off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_lock(&p->mu);
+    uint64_t v = off >= 0x1000 && off < 0x1040 ? p->io_regs[(off - 0x1000) / 8] : 0;
+    pthread_mutex_unlock(&p->mu);
+    return v;
 }
 
 static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPvgLite *p = opaque;
     (void)size;
+    pthread_mutex_lock(&p->mu);
     if (off >= 0x1000 && off < 0x1040) p->io_regs[(off - 0x1000) / 8] = v;
     if (off == 0x1018) do_mapper(p);
+    pthread_mutex_unlock(&p->mu);
 }
 
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
+    pthread_mutex_init(&p->mu, NULL);
     p->layer_lock = OS_UNFAIR_LOCK_INIT;
     p->display_lock = OS_UNFAIR_LOCK_INIT;
     atomic_init(&p->metal, NULL);
@@ -834,6 +841,8 @@ HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_
     p->log = getenv("HV_PVG_LITE_LOG") != NULL;
     p->tally = getenv("HV_PVG_TALLY") != NULL;
     hv_machine_add_mmio(m, gfx_pa, 0x10000, p, gfx_read, gfx_write, "gfx");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     hv_machine_add_mmio(m, iosfc_pa, 0x10000, p, iosfc_read, iosfc_write, "iosurface");
+    m->mmio[m->nmmio - 1].self_locked = 1;
     return p;
 }
