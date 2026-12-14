@@ -20,7 +20,7 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -41,6 +41,8 @@ static void knobs_init(void) {
        code ~15% bigger and the region filled sooner; with segments that costs little, and on the phone (2026-12-13,
        spawn bench) it ran 10-15% fewer instructions and ~10% faster. */
     if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
+    if (!getenv("HV_CODE_MASK")) hv_knob[HV_K_CODEMASK] = 1;
+    if (!getenv("HV_KEEP_SEGS")) hv_knob[HV_K_KSEGS] = 4;
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -386,7 +388,11 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
     r->cva = calloc(pages, sizeof *r->cva);
-    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead && r->cva ? 0 : -1;
+    r->code_mask = calloc(pages, sizeof *r->code_mask);
+    r->code_wstart = calloc(pages, sizeof *r->code_wstart);
+    r->code_wend = calloc(pages, sizeof *r->code_wend);
+    r->code_spared = calloc(pages, sizeof *r->code_spared);
+    return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead && r->cva && r->code_mask && r->code_wstart && r->code_wend && r->code_spared ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -417,9 +423,11 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     /* Blocks remember the generation they were made under; a stale one is
        retranslated the next time it is looked up. The block running now may
        finish with the old code, as it would with a real instruction pipeline. */
+    __atomic_store_n(&r->code_mask[pg], 0, __ATOMIC_SEQ_CST); /* before the generation: a block made under the new one marks its own */
     r->code_pages[pg] = 0;
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
     m->stats.flush_smc++;
+    if (m->stats_interval) m->stats.smc_by[!hv_self ? 2 : hv_self->el ? 1 : 0]++;
     if (hv_smc_counts && pg < hv_smc_pages) {
         hv_smc_counts[pg]++;
         uint64_t caller = hv_self ? hv_self->pc : 0;
@@ -529,8 +537,20 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
         if (r->readonly) return 0; /* ROM: writes are ignored */
         uint64_t off = pa - r->pa;
         uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
+        int counted = 0;
         for (uint64_t pg = first; pg <= last; pg++)
-            if (r->code_pages[pg]) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS)); /* a write to code */
+            if (r->code_pages[pg]) { /* a write to a page with code: drop its translations, unless it misses them */
+                if (first == last && hv_knob[HV_K_CODEMASK]) {
+                    __atomic_add_fetch(&r->code_wstart[pg], 1, __ATOMIC_SEQ_CST); /* then the mask: see lookup in dispatch.c */
+                    counted = 1;
+                    if (!(__atomic_load_n(&r->code_mask[pg], __ATOMIC_SEQ_CST) & hv_code_bits(off, len)) &&
+                        __atomic_add_fetch(&r->code_spared[pg], 1, __ATOMIC_RELAXED) <= 64) {
+                        if (m->stats_interval) m->stats.code_writes_spared++;
+                        continue;
+                    }
+                }
+                hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
+            }
         if (m->watch_pa && m->watch_pa - pa < len) {
             uint64_t v = 0;
             memcpy(&v, (const uint8_t *)buf + (m->watch_pa - pa), len - (m->watch_pa - pa) < 8 ? len - (m->watch_pa - pa) : 8);
@@ -539,6 +559,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->access_pc);
         }
         memcpy(r->host + off, buf, len);
+        if (counted) __atomic_add_fetch(&r->code_wend[first], 1, __ATOMIC_SEQ_CST);
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);

@@ -20,6 +20,12 @@
 
 /* The translation statistics' record of code translated before (lookup): emptied by a full flush. */
 static uint64_t seen_va[1 << 20], seen_vapa[1 << 20], seen_pa[1 << 20];
+/* --stats: blocks segment flushes dropped, by VA, PA and flags, in this ring of segments and the last (dropped[cur & 1]) */
+static uint64_t dropped[2][1 << 20];
+static uint32_t dropped_cur, dropped_flushes;
+static uint32_t dropped_hash(uint64_t va, uint64_t pa, uint32_t flags) {
+    return (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 38);
+}
 /* First-translation bitmap for dyld shared-region blocks (2^24 bits = 2 MB): blocks re-executed
    after a segment rotation are promoted to the keep area while headroom remains for EL1 kernel code. */
 static uint64_t seen_sr[1 << 18];
@@ -43,9 +49,19 @@ void hv_keep_layout(HvMachine *m) {
     m->keep_base = (size_t)nseg * m->seg_words;
     m->keep_end = keep ? cap : m->keep_base;
     m->keep_used = 0;
-    m->nkslots = 0;
     uint32_t kslots = keep ? (uint32_t)((uint64_t)m->max_slots * (uint64_t)pct / 100) : 0;
     m->seg_slots = (m->max_slots - kslots) / (uint32_t)nseg;
+    /* HV_KEEP_SEGS: the keep area in segments of its own (each at least 4 MB) */
+    int nk = hv_knob[HV_K_KSEGS];
+    if (nk < 1) nk = 1;
+    if (nk > HV_MAX_KSEGS) nk = HV_MAX_KSEGS;
+    while (nk > 1 && keep / (size_t)nk < (1u << 20)) nk--;
+    m->nkseg = (uint32_t)nk;
+    m->kseg_cur = 0;
+    m->kseg_words = (keep / (size_t)nk) & ~(size_t)1;
+    m->kseg_slots = (m->max_slots - (uint32_t)nseg * m->seg_slots) / (uint32_t)nk;
+    m->kseg_filled = 0;
+    memset(m->kseg_nslots, 0, sizeof m->kseg_nslots);
 }
 
 /* Empty the next segment, to fill it now. Every other CPU is parked. The blocks there go, and every way into them
@@ -67,19 +83,10 @@ static size_t host_page_size(void) {
     return pg > 0 ? (size_t)pg : 4096;
 }
 
-void hv_flush_segment(HvMachine *m) {
-    uint32_t s = (m->seg_cur + 1) % m->nseg;
-    m->stats.block_flushes++;
-    m->stats.flush_segment++;
-    __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST); /* threads' chunks are in the old segment */
-    m->seg_filled |= 1ull << m->seg_cur;
-    m->seg_cur = s;
-    m->seg_used = 0;
-    if (!(m->seg_filled >> s & 1)) { /* nothing there yet */
-        m->seg_nslots[s] = 0;
-        return;
-    }
-    const uint32_t *lo = m->jit.base + (size_t)s * m->seg_words, *hi = lo + m->seg_words;
+/* Empty a segment (keep: of the keep area) before it is filled again. Every other CPU is parked. */
+static void empty_segment(HvMachine *m, int keep, uint32_t s) {
+    const uint32_t *lo = m->jit.base + (keep ? m->keep_base + (size_t)s * m->kseg_words : (size_t)s * m->seg_words);
+    const uint32_t *hi = lo + (keep ? m->kseg_words : m->seg_words);
 #define IN_SEG(p) ((const uint32_t *)(p) >= lo && (const uint32_t *)(p) < hi)
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
@@ -89,14 +96,18 @@ void hv_flush_segment(HvMachine *m) {
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     /* The slots in use outside this segment's range: [start, end) pairs. */
-    uint32_t rng[HV_MAX_SEGS + 1][2], nr = 0;
+    uint32_t rng[HV_MAX_SEGS + HV_MAX_KSEGS][2], nr = 0;
     for (uint32_t k = 0; k < m->nseg; k++)
-        if (k != s) {
+        if (keep || k != s) {
             uint32_t n = m->seg_nslots[k] < m->seg_slots ? m->seg_nslots[k] : m->seg_slots;
             rng[nr][0] = k * m->seg_slots, rng[nr][1] = k * m->seg_slots + n, nr++;
         }
-    uint32_t kb = m->nseg * m->seg_slots, kn = m->nkslots < m->max_slots - kb ? m->nkslots : m->max_slots - kb;
-    rng[nr][0] = kb, rng[nr][1] = kb + kn, nr++;
+    uint32_t kb = m->nseg * m->seg_slots;
+    for (uint32_t k = 0; k < m->nkseg; k++)
+        if (!keep || k != s) {
+            uint32_t n = m->kseg_nslots[k] < m->kseg_slots ? m->kseg_nslots[k] : m->kseg_slots;
+            rng[nr][0] = kb + k * m->kseg_slots, rng[nr][1] = kb + k * m->kseg_slots + n, nr++;
+        }
     for (uint32_t r = 0; r < nr; r++)
         for (uint32_t i = rng[r][0]; i < rng[r][1]; i++) {
             uint64_t t = m->slots[i];
@@ -130,12 +141,18 @@ void hv_flush_segment(HvMachine *m) {
             ram->xhead[pg] = i + 1;
             m->nxchained++;
         }
-    m->seg_nslots[s] = 0;
+    if (keep) m->kseg_nslots[s] = 0;
+    else m->seg_nslots[s] = 0;
     /* The blocks that stay, packed, and the hash made again from them.
        Keep segment pages resident (no STW fallocate punch-hole / MADV_DONTNEED) so reuse avoids TLB shootdowns and minor faults. */
     int n = 0;
+    if (m->stats_interval && !keep && ++dropped_flushes % m->nseg == 0) dropped_cur ^= 1, memset(dropped[dropped_cur], 0, sizeof dropped[0]);
     for (int i = 0; i < m->nblocks; i++)
         if (!IN_SEG(m->blocks[i].code)) m->blocks[n++] = m->blocks[i];
+        else if (m->stats_interval) {
+            uint32_t d = dropped_hash(m->blocks[i].va, m->blocks[i].pa, m->blocks[i].flags);
+            dropped[dropped_cur][d >> 6] |= 1ull << (d & 63);
+        }
     m->nblocks = n;
     memset(m->hash, 0, sizeof m->hash);
     for (int i = 0; i < n; i++) {
@@ -145,6 +162,40 @@ void hv_flush_segment(HvMachine *m) {
         m->hash[h] = b;
     }
 #undef IN_SEG
+}
+
+void hv_flush_segment(HvMachine *m) {
+    uint32_t s = (m->seg_cur + 1) % m->nseg;
+    m->stats.block_flushes++;
+    m->stats.flush_segment++;
+    __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST); /* threads' chunks are in the old segment */
+    m->seg_filled |= 1ull << m->seg_cur;
+    m->seg_cur = s;
+    m->seg_used = 0;
+    if (!(m->seg_filled >> s & 1)) { /* nothing there yet */
+        m->seg_nslots[s] = 0;
+        return;
+    }
+    empty_segment(m, 0, s);
+}
+
+/* The keep area is full: on to its next segment. Its hot code, gone with the oldest, is kept again as it is
+   translated again (seen_sr; the kernel's always), so what stays there is what is in use now, not what was at boot. */
+void hv_flush_keep_segment(HvMachine *m) {
+    uint32_t s = (m->kseg_cur + 1) % m->nkseg;
+    m->stats.block_flushes++;
+    m->stats.flush_keep++;
+    __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&m->keep_gen, 1, __ATOMIC_SEQ_CST); /* threads' keep chunks are in the old one */
+    m->kseg_filled |= 1ull << m->kseg_cur;
+    m->kseg_cur = s;
+    m->keep_used = 0;
+    if (s == 0) memset(seen_sr, 0, sizeof seen_sr); /* once round: what is hot is seen again */
+    if (!(m->kseg_filled >> s & 1)) {
+        m->kseg_nslots[s] = 0;
+        return;
+    }
+    empty_segment(m, 1, s);
 }
 
 void hv_flush_blocks(HvMachine *m) {
@@ -289,6 +340,10 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         jc[j].va = va, jc[j].b = b;
         return b;
     }
+    int stale = 0; /* --stats: held still, made before its page was written */
+    if (m->stats_interval)
+        for (HvBlock *o = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); o && !stale; o = __atomic_load_n(&o->next, __ATOMIC_ACQUIRE))
+            stale = o->va == kva && o->pa == pa && o->flags == flags;
 
     int want = 0; /* what to flush if this fails: 1 everything, 2 on to the next segment, 0 what is pending already */
     if (m->flush_pending) goto flush_unlocked;
@@ -303,6 +358,11 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     }
+    /* HV_CODE_MASK: writes to this page that miss its code leave its blocks (hv_phys_write); one running while this
+       block is made may have changed what it reads, so they are counted first (before the mask: see below). */
+    int mask_code = hv_knob[HV_K_CODEMASK];
+    uint32_t we0 = mask_code ? __atomic_load_n(&ram->code_wend[pg], __ATOMIC_SEQ_CST) : 0;
+    uint32_t ws0 = mask_code ? __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_SEQ_CST) : 0;
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = kva, .pa = pa, .flags = flags, .gen = gen, .ram = (uint8_t)(ram - m->ram + 1), .pg = (uint32_t)pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST),
                   .shared = (uint32_t)hv_share_ok(ram, va, pa, flags)};
@@ -311,11 +371,11 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         uint32_t hs = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
         uint64_t bit = 1ull << (hs & 63);
         if (__atomic_fetch_or(&seen_sr[hs >> 6], bit, __ATOMIC_RELAXED) & bit) {
-            size_t kcap = m->keep_end - m->keep_base;
-            uint32_t kslots_cap = m->max_slots - m->nseg * m->seg_slots;
-            if (m->keep_used < (kcap / 100) * 68 && m->nkslots < (uint32_t)((uint64_t)kslots_cap * 68 / 100))
+            /* With one keep segment it is never emptied but all at once: leave the kernel's code a third of it. */
+            if (m->nkseg > 1 || (m->keep_used < (m->kseg_words / 100) * 68 && m->kseg_nslots[0] < (uint32_t)((uint64_t)m->kseg_slots * 68 / 100)))
                 hot_sr = 1;
         }
+
     }
     nb.keep = ((flags & HV_BLOCK_EL1) || hot_sr) && m->keep_end > m->keep_base; /* kernel + hot dyld shared cache */
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
@@ -327,12 +387,23 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         m->stats.translate_ticks += mach_absolute_time() - t0;
         m->stats.translated_insns += nb.ninsns;
     }
+    if (mask_code) {
+        /* Mark the bytes read, then look for writes: a write that counted itself after this read of the count sees
+           the mark (both sequentially consistent) and drops the page; one before, or under way when the counts were
+           read, means this block may be out of date already: it runs this once and is made again next time. */
+        __atomic_fetch_or(&ram->code_mask[pg], hv_code_bits(pa, 4ull * hv_translate_last_read(&nb)), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ram->code_spared[pg], 0, __ATOMIC_RELAXED); /* code here is in use: spare writes again */
+        if (ws0 != we0 || __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_SEQ_CST) != ws0) {
+            nb.gen = gen - 1;
+            if (m->stats_interval) m->stats.code_reads_raced++;
+        }
+    }
     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
     size_t used0 = m->seg_used + m->keep_used;
     if (hv_translate_place(m, &nb) != 0) { /* JIT region full: the next segment, or everything if it was the keep area */
         pthread_mutex_lock(&m->tr_mu);
-        if (nb.keep) m->stats.flush_full++, want = 1;
-        else want = 2; /* the segment: on to the next */
+        if (nb.keep && m->nkseg < 2) m->stats.flush_full++, want = 1;
+        else want = nb.keep ? 4 : 2; /* the segment (of the keep area): on to the next */
         goto flush;
     }
     if (hv_knob[HV_K_PERFMAP] >= 2) hv_perfmap_insns(nb.va, code, nb.ninsns);
@@ -369,7 +440,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 38);
         uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 38);
         if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
-        if (seen_vapa[hp >> 6] >> (hp & 63) & 1) m->stats.retrans_vapa++;
+        int seen_before = seen_vapa[hp >> 6] >> (hp & 63) & 1;
+        if (seen_before) m->stats.retrans_vapa++;
         seen_va[hv >> 6] |= 1ull << (hv & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
         /* The same code (PA and flags) at another VA: a process's own binary or dyld, slid elsewhere in each process. */
@@ -380,6 +452,10 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             m->stats.retrans_pa_at[(va >> 55) & 1 ? 0 : va >= 0x180000000ull && va < 0x400000000ull ? 1 : 2]++;
         }
         seen_pa[hq >> 6] |= 1ull << (hq & 63);
+        uint32_t d = dropped_hash(kva, pa, flags);
+        int where = (va >> 55) & 1 ? 0 : va >= 0x180000000ull && va < 0x400000000ull ? 1 : 2;
+        int was_dropped = (dropped[0][d >> 6] | dropped[1][d >> 6]) >> (d & 63) & 1;
+        if (stale || was_dropped || seen_before) m->stats.retrans_cause[where][stale ? 0 : was_dropped ? 1 : 2]++;
     }
     m->nblocks++;
     b->seq = __atomic_add_fetch(&m->code_seq, 1, __ATOMIC_RELEASE);
@@ -777,12 +853,12 @@ static void print_stats(HvCpu *cpu, int force) {
 #define RATE(f) ((double)(s->f - last.f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%% pa %.0f%% [k %.0f sr %.0f u %.0f]/s; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
-            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (segment %u of %u %.0f MB, keep %.0f MB, %llu full flushes, %llu segments, kept %.0f/s), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (segment %u of %u %.0f MB, keep %u of %u %.0f MB, %llu full flushes, %llu segments, %llu keep segments, kept %.0f/s), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
             (double)(now - start_t) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_pa) / (RATE(translations) + 1e-9), RATE(retrans_pa_at[0]), RATE(retrans_pa_at[1]), RATE(retrans_pa_at[2]), 100.0 * (double)(s->translate_ticks - last.translate_ticks) / (double)(now - last_t), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
-            RATE(flush_ic), RATE(flush_full), m->nblocks, m->seg_cur, m->nseg, (double)m->seg_used * 4 / (1 << 20), (double)m->keep_used * 4 / (1 << 20), (unsigned long long)s->flush_full, (unsigned long long)s->flush_segment, RATE(kept), RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            RATE(flush_ic), RATE(flush_full), m->nblocks, m->seg_cur, m->nseg, (double)m->seg_used * 4 / (1 << 20), m->kseg_cur + 1, m->nkseg, (double)m->keep_used * 4 / (1 << 20), (unsigned long long)s->flush_full, (unsigned long long)s->flush_segment, (unsigned long long)s->flush_keep, RATE(kept), RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
     {
         double tot = 0;
@@ -868,6 +944,14 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(tlb_range_flushes), RATE(range_spared), RATE(kernel_ranges));
         fprintf(stderr, "  whole branch-cache drops/s: user half %.0f, kernel half %.0f, a process's by TLBI ASID %.0f, by a range of 64 MB+ %.0f\n",
                 RATE(ijc_reset_kind[0]), RATE(ijc_reset_kind[1]), RATE(ijc_reset_kind[2]), RATE(ijc_reset_kind[3]));
+        fprintf(stderr, "  translated again/s (page written, dropped by a segment flush, other): kernel %.0f %.0f %.0f, shared region %.0f %.0f %.0f, "
+                        "other user %.0f %.0f %.0f; code pages dropped for writes/s by EL0 %.0f, EL1 %.0f, devices %.0f\n",
+                RATE(retrans_cause[0][0]), RATE(retrans_cause[0][1]), RATE(retrans_cause[0][2]), RATE(retrans_cause[1][0]), RATE(retrans_cause[1][1]),
+                RATE(retrans_cause[1][2]), RATE(retrans_cause[2][0]), RATE(retrans_cause[2][1]), RATE(retrans_cause[2][2]), RATE(smc_by[0]), RATE(smc_by[1]),
+                RATE(smc_by[2]));
+        fprintf(stderr, "  chains out of a branch's reach (through the far jump) %.0f/s\n", RATE(chained_far));
+        fprintf(stderr, "  writes to code pages that missed the code %.0f/s; translations made again for a write meanwhile %.0f/s\n", RATE(code_writes_spared),
+                RATE(code_reads_raced));
         fprintf(stderr, "  code changes/s: no cached target into the page %.0f, that VA page's targets dropped %.0f, all dropped %.0f\n",
                 RATE(code_ijc[0]), RATE(code_ijc[1]), RATE(code_ijc[2]));
         fprintf(stderr, "  TLBIs left to other CPUs/s: raced %.0f, every address space's cached targets %.0f, big range %.0f, ASID or all %.0f\n",
@@ -951,6 +1035,23 @@ static void print_stats(HvCpu *cpu, int force) {
    same 16 KB page, so when that page's code is invalidated the stale blocks are
    only reachable from each other, and the exit_req check before every chained
    jump gets a block that just wrote its own page back to the dispatcher. */
+/* Point a chained slot's B at its block: straight there when in reach (128 MB), else at the far jump before the
+   stub, which goes through the slot (set already). Returns the site. */
+static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b) {
+    uint32_t *site = hv_jit_at(m, m->slot_site[idx]), *stub = hv_jit_at(m, m->slot_stub[idx]);
+    if (!site) return NULL;
+    int64_t off = b->code - site;
+    if (!(off >= -(1 << 25) && off < (1 << 25))) {
+        if (!stub) return site;
+        off = (stub - HV_CHAIN_FAR_WORDS) - site;
+        if (m->stats_interval) m->stats.chained_far++;
+    }
+    uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+    hv_jit_write(&m->jit, site, &insn, 4);
+    hv_jit_finish(&m->jit, site, 1);
+    return site;
+}
+
 static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     uint32_t idx = (uint32_t)(slot - m->slots);
     if (m->gen_checks && (b->jit_gen != m->jit_gen || (m->slot_site[idx] && (uint64_t)(m->slot_site[idx] - 1) >= m->jit.used)))
@@ -974,13 +1075,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         bram->xhead[b->pg] = idx + 1;
         m->nxchained++;
         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-        uint32_t *site = hv_jit_at(m, m->slot_site[idx]);
-        int64_t off = site ? b->code - site : 0;
-        if (site && off >= -(1 << 25) && off < (1 << 25)) {
-            uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
-            hv_jit_write(&m->jit, site, &insn, 4);
-            hv_jit_finish(&m->jit, site, 1);
-        }
+        chain_site(m, idx, b);
         m->stats.chained++;
         if (m->stats_interval) m->stats.xchained++;
         pthread_mutex_unlock(&m->tr_mu);
@@ -989,18 +1084,14 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     uint64_t expected = 0;
     if (!__atomic_compare_exchange_n(slot, &expected, (uint64_t)(uintptr_t)b->code, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return;
-    /* And the stub's B, when the target is in its range: a direct branch, no load. */
-    uint32_t *site = hv_jit_at(m, m->slot_site[idx]);
-    int64_t off = site ? b->code - site : 0;
-    if (site && off >= -(1 << 25) && off < (1 << 25)) {
-        uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
-        hv_jit_write(&m->jit, site, &insn, 4);
-        hv_jit_finish(&m->jit, site, 1);
-    }
+    /* And the stub's B: a direct branch, no load. */
+    uint32_t *site = chain_site(m, idx, b);
     uint32_t *cond = hv_jit_at(m, m->slot_cond[idx]);
-    if (cond) { /* the conditional branch to that stub, too */
-        uint32_t insn = *cond;
-        if (hv_branch_retarget(&insn, b->code - cond)) {
+    if (cond && site) { /* the conditional branch to that stub, too: to where the B goes */
+        uint32_t insn = *cond, *stub = hv_jit_at(m, m->slot_stub[idx]);
+        int ok = hv_branch_retarget(&insn, b->code - cond);
+        if (!ok && stub) insn = *cond, ok = hv_branch_retarget(&insn, (stub - HV_CHAIN_FAR_WORDS) - cond);
+        if (ok) {
             hv_jit_write(&m->jit, cond, &insn, 4);
             hv_jit_finish(&m->jit, cond, 1);
         }
@@ -1057,8 +1148,11 @@ static void stop_the_world(HvCpu *cpu) {
         if (m->gen_checks) for (int i = 0; i < m->ncpus; i++) if (m->cpus[i] && m->cpus[i] != cpu && m->cpus[i]->pc_state->active) fprintf(stderr, "hengevm: flush while cpu %d is active\n", i);
         pthread_mutex_lock(&m->tr_mu);
         what |= __atomic_exchange_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST); /* asked for meanwhile */
-        if (what == 2) hv_flush_segment(m);
-        else hv_flush_blocks(m);
+        if (what & 1) hv_flush_blocks(m);
+        else {
+            if (what & 2) hv_flush_segment(m);
+            if (what & 4) hv_flush_keep_segment(m);
+        }
         pthread_mutex_unlock(&m->tr_mu);
         pthread_mutex_lock(&m->stw_mu);
         __atomic_store_n(&m->stw_active, 0, __ATOMIC_SEQ_CST);

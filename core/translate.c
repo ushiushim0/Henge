@@ -97,6 +97,7 @@ typedef struct {
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t pool_at;    /* where the literal pool is, in the cold part */
+    uint32_t plan_read;  /* guest instructions plan_groups read (it may look past the block's end) */
     uint32_t flags;
     int slow_mem;
     uint64_t page;       /* guest VA of the 16 KB page the block is in */
@@ -431,9 +432,9 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
            changes with every CPU parked, so it is the one this block will be placed in.) */
         HvMachine *m = e->m;
         if (e->keep) {
-            uint32_t k = __atomic_fetch_add(&m->nkslots, 1, __ATOMIC_RELAXED);
-            uint32_t kb = m->nseg * m->seg_slots;
-            slot_index = k < m->max_slots - kb ? kb + k : ~0u;
+            uint32_t s = m->kseg_cur;
+            uint32_t k = __atomic_fetch_add(&m->kseg_nslots[s], 1, __ATOMIC_RELAXED);
+            slot_index = k < m->kseg_slots ? m->nseg * m->seg_slots + s * m->kseg_slots + k : ~0u;
         } else {
             uint32_t s = m->seg_cur;
             uint32_t k = __atomic_fetch_add(&m->seg_nslots[s], 1, __ATOMIC_RELAXED);
@@ -475,11 +476,18 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         put(e, CBNZ_X(7));                                      /* not mapped so now: the branch cache */
     }
     /* Chaining rewrites this B to go straight to the target block (one aligned
-       B may be rewritten while other CPUs run it); until then, or when the
-       target is out of B's range, it goes to the stub, into hv_chain_thunk. */
+       B may be rewritten while other CPUs run it), or, when the target is out
+       of B's range (128 MB: the keep area and the segments are further apart),
+       to the far jump before the stub, through the slot. Until then it goes to
+       the stub, into hv_chain_thunk. */
     uint32_t site_at = e->n;
     put(e, B_OP | 1);
     if (!p0) cold_on(e);
+    uint32_t far_at = e->n;                /* HV_CHAIN_FAR_WORDS before the stub (chain() in dispatch.c) */
+    put(e, 0x58000000u | 15);              /* ldr x15, =the slot's address (the stub's data, set below) */
+    put(e, LDR_X(15, 15, 0));              /* ldr x15, [x15]: the target block, as chained */
+    put(e, 0xb4000000u | 2u << 5 | 15);    /* cbz x15, the stub: unchained meanwhile (hv_invalidate_code) */
+    put(e, BR_X(15));
     link_here(e, site_at, p0);
     if (e->nsite < MAX_OOL) {
         e->site[e->nsite].slot = slot_index;
@@ -497,6 +505,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     put(e, LDR_X(15, 28, HV_CPU_CHAIN_THUNK));
     if ((e->n & 1) == 0) put(e, 0xd503201f);                         /* nop: the data starts 8-byte aligned */
     put(e, BLR_X(15));
+    if (far_at < MAX_WORDS) e->w[far_at] = 0x58000000u | ((e->n - far_at) & 0x7ffffu) << 5 | 15;
     put(e, (uint32_t)(uintptr_t)slot);
     put(e, (uint32_t)((uintptr_t)slot >> 32));
     put(e, (uint32_t)slide_mark(e, target));
@@ -1984,6 +1993,7 @@ static int group_op(const HvMemOp *op) {
 
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
+    e->plan_read = 0;
     memset(e->gid, -1, sizeof e->gid);
     if (e->nogroup || e->slow_mem) return;
     int cur[32];
@@ -1992,6 +2002,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
 #define KILL(r) (cur[(r) & 31] = -1)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
         uint32_t insn = code[i];
+        e->plan_read = i + 1;
         if (i > 0 && (va + 4ull * i == e->m->stop_pc || va + 4ull * i == e->m->stop_pc2)) break;
         HvInsnKind kind = hv_classify(insn);
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
@@ -2226,6 +2237,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     return 0;
 }
 
+/* Guest instructions this thread's last block was made from, from its start: the block's and any read past them. */
+uint32_t hv_translate_last_read(const HvBlock *b) { return E.plan_read > b->ninsns ? E.plan_read : b->ninsns; }
 uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
 
 /* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
@@ -2257,8 +2270,8 @@ static __thread Chunk nchunk, kchunk;
 static uint32_t *keep_reserve(HvMachine *m, size_t words) {
     words = (words + 1) & ~(size_t)1;
     size_t at = __atomic_fetch_add(&m->keep_used, words, __ATOMIC_RELAXED);
-    if (m->keep_base + at + words > m->keep_end) return NULL; /* full: a full flush */
-    return m->jit.base + m->keep_base + at;
+    if (at + words > m->kseg_words) return NULL; /* full: on to the next keep segment (with one, a full flush) */
+    return m->jit.base + m->keep_base + (size_t)m->kseg_cur * m->kseg_words + at;
 }
 
 static uint32_t *seg_reserve(HvMachine *m, size_t words) {
@@ -2270,10 +2283,11 @@ static uint32_t *seg_reserve(HvMachine *m, size_t words) {
 
 static int chunk_take(HvMachine *m, int keep, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at) {
     Chunk *c = keep ? &kchunk : &nchunk;
-    /* Moving on to the next segment ends the segment chunks (jit_gen), a full flush both (keep_gen too). */
+    /* Moving on to the next segment ends the segment chunks (jit_gen), to the next keep segment or a full flush
+       both (keep_gen too). */
     uint64_t gen = keep ? __atomic_load_n(&m->keep_gen, __ATOMIC_SEQ_CST) : __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (c->m != m || c->gen != gen || !c->hot || (size_t)(c->cold - c->hot) < (size_t)hot + cold) {
-        size_t area = keep ? m->keep_end - m->keep_base : m->seg_words;
+        size_t area = keep ? m->kseg_words : m->seg_words;
         size_t want = JIT_CHUNK_WORDS;
         if (want > area) want = area;
         if (want < (size_t)hot + cold) want = (size_t)hot + cold;
@@ -2366,9 +2380,15 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;
         uint32_t at = e->site[k].at;
+        const uint32_t *far = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub - HV_CHAIN_FAR_WORDS; /* out of reach: through the slot */
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
+        if (!(off >= -(1 << 25) && off < (1 << 25))) off = far - ((e->site[k].cold ? cold : dst) + at);
         if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
-        if (e->site[k].has_cond) hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
+        if (e->site[k].has_cond) {
+            uint32_t *c = &e->hot[e->site[k].cond_at], insn = *c;
+            if (hv_branch_retarget(&insn, code - (dst + e->site[k].cond_at)) || (insn = *c, hv_branch_retarget(&insn, far - (dst + e->site[k].cond_at))))
+                *c = insn;
+        }
         if (m->stats_interval) m->stats.chained_early++;
     }
     if (e->flat) {

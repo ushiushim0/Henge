@@ -39,6 +39,8 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_last_words(void);
+#define HV_CHAIN_FAR_WORDS 4 /* a chainable exit's far jump, just before its stub */
+uint32_t hv_translate_last_read(const HvBlock *b);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
 
