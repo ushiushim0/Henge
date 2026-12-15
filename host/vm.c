@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <sys/ucontext.h>
 #include <errno.h>
 #include <stdio.h>
@@ -214,6 +215,17 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
             for (uint32_t k = 0; k < m.max_slots; k++)
                 if (m.slots && m.slots[k] == pc) fprintf(stderr, "  chain slot %u holds it\n", k);
         }
+        fflush(stderr);
+    } else { /* outside translated code: the process ends here, so say where, for a log with nothing after it */
+        Dl_info di;
+        const char *lib = "?", *fn = "?";
+        uint64_t base = 0;
+        if (dladdr((void *)(uintptr_t)pc, &di)) {
+            lib = di.dli_fname ? di.dli_fname : "?", fn = di.dli_sname ? di.dli_sname : "?", base = (uint64_t)(uintptr_t)di.dli_fbase;
+            if (strrchr(lib, '/')) lib = strrchr(lib, '/') + 1;
+        }
+        fprintf(stderr, "hengevm: signal %d at pc %llx (%s+%llx, in %s), address %p, lr %llx\n", sig, (unsigned long long)pc, lib,
+                (unsigned long long)(pc - base), fn, info->si_addr, (unsigned long long)UC_LR(uc));
         fflush(stderr);
     }
     struct sigaction *prior = sig == SIGILL ? &prior_ill : sig == SIGBUS ? &prior_bus : &prior_segv;

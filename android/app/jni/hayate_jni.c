@@ -19,6 +19,7 @@
 #include <android/native_window_jni.h>
 
 #include "android_host.h"
+#include "emulate.h"
 #include "install.h"
 #include "pl061.h"
 #include "pvg_lite.h"
@@ -90,14 +91,33 @@ static double seconds_since_start(void) {
     return (double)(now.tv_sec - started_at.tv_sec) + (now.tv_nsec - started_at.tv_nsec) / 1e9;
 }
 
+/* Why the machine stopped, in a few words, for the app to show (stopReason). */
+static char stop_reason[160];
+
 static void on_machine_exit(int reason) {
     HvCpu *c = hv_vm_cpu(0);
+    snprintf(stop_reason, sizeof stop_reason, "%s, guest PC %llx at EL%u, after %.0f s", c->halted == 4 ? "the guest panicked" : hv_vm_reason_name(reason),
+             (unsigned long long)c->pc, c->el, seconds_since_start());
     fprintf(stderr, "\nhayate: the machine stopped (%s) after %.1f s, halted %u\n", hv_vm_reason_name(reason), seconds_since_start(), c->halted);
     hv_android_report_cpu0(stderr);
     hv_vm_flush_disks();
     /* PSCI SYSTEM_OFF (1) or SYSTEM_RESET (2), else stopped (3 by the host, 4 the guest's panic, or an error) */
     state = c->halted == 1 ? SHUT_DOWN : c->halted == 2 ? RESET : STOPPED;
     LOG("the Mac %s", state == SHUT_DOWN ? "shut down" : state == RESET ? "restarts" : "stopped");
+}
+
+/* This CPU's features, for a log read on another phone: those it lacks are hidden from the guest
+   (core/sysreg.c), and what the guest runs of them anyway is done in C (core/emulate.c). */
+static void log_host_cpu(void) {
+    uint32_t lack = hv_host_missing();
+    fprintf(stderr, "hayate: this CPU's features:\n");
+    hv_android_check_cpu(stderr);
+    static const char *names[] = {"flagm", "jscvt", "fcma", "frintts", "sha3", "sha512", "fhm", "lrcpc", "lrcpc2"};
+    if (!lack) return;
+    fprintf(stderr, "hayate: done in software (this CPU lacks them):");
+    for (int i = 0; i < 9; i++)
+        if (lack & 1u << i) fprintf(stderr, " %s", names[i]);
+    fprintf(stderr, "\n");
 }
 
 static void jstr(JNIEnv *env, jstring s, char *out, size_t n) {
@@ -228,10 +248,7 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
     int cpus = getenv("HAYATE_CPUS") ? atoi(getenv("HAYATE_CPUS")) : cores < 4 ? (int)cores : 4;
     if (cpus < 1) cpus = 1;
     if (cpus > 8) cpus = 8;
-    if (hv_android_check_cpu(NULL)) {
-        fprintf(stderr, "hayate: this CPU lacks features the guest is told about:\n");
-        hv_android_check_cpu(stderr);
-    }
+    log_host_cpu();
     char rom[1200], disk[1200], aux[1200];
     snprintf(rom, sizeof rom, "%s/AVPBooter.vmapple2.bin", dir);
     snprintf(disk, sizeof disk, "%s/disk.img", dir);
@@ -673,7 +690,7 @@ JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_install(JNIEnv *env, jc
     if (state != NOT_STARTED) return (*env)->NewStringUTF(env, "A Mac has already run in this process.");
     char dir[1024], ipsw[1024], work[1024], log[1024], err[256];
     jstr(env, jdir, dir, sizeof dir), jstr(env, jipsw, ipsw, sizeof ipsw), jstr(env, jwork, work, sizeof work), jstr(env, jlog, log, sizeof log);
-    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644); /* after the app's own lines (NewMacActivity starts it) */
     if (fd >= 0) {
         dup2(fd, 1);
         dup2(fd, 2);
@@ -711,6 +728,7 @@ JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_install(JNIEnv *env, jc
     HvVmConfig vc = {.rom = rom, .disk = disk, .aux = aux, .aux_offset = 16384, .ecid = ecid, .ram_mb = (uint64_t)ram_mb,
                      .ncpus = cpus, .log = 1, .installer = 1, .no_net = 1, .no_sound = 1};
     fprintf(stderr, "hayate: installing %s on %s with %d CPUs, %d MB RAM\n", ipsw, dir, cpus, ram_mb);
+    log_host_cpu();
     if (hv_vm_create(&vc, err, sizeof err) != 0) {
         fprintf(stderr, "hayate: %s\n", err);
         return (*env)->NewStringUTF(env, err);
@@ -725,6 +743,12 @@ JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_install(JNIEnv *env, jc
     state = RUNNING;
     hv_vm_start(1, on_machine_exit);
     return NULL;
+}
+
+/* Why the machine stopped ("" while it runs). */
+JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_stopReason(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return (*env)->NewStringUTF(env, stop_reason);
 }
 
 /* The install's step (installDone when it finished, installFailed when it failed, -1 before it
