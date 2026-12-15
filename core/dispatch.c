@@ -17,6 +17,7 @@
 #include "mmu.h"
 #include "sysreg.h"
 #include "translate.h"
+#include "emulate.h"
 
 /* The translation statistics' record of code translated before (lookup): emptied by a full flush. */
 static uint64_t seen_va[1 << 20], seen_vapa[1 << 20], seen_pa[1 << 20];
@@ -612,7 +613,7 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
        that plus this process's slide. */
     if (info_copy.pc & 1) info_copy.pc = info_copy.pc - 1 + (uint64_t)cpu->vdelta;
     const HvHelperInfo *info = &info_copy;
-    if (info->op < 12 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
+    if (info->op < 16 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
         reg_hist[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
     switch (info->op) {
@@ -659,6 +660,10 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
         return 1;
     case HV_OP_WFE:
         return wfe(cpu);
+    case HV_OP_EMUL:
+        if (hv_emulate(cpu, info->insn) == 0) return 0;
+        hv_raise_undef(cpu, info->pc);
+        return 1;
     case HV_OP_UNDEF:
     default:
         hv_raise_undef(cpu, info->pc);

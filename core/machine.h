@@ -146,7 +146,7 @@ typedef struct HvStats {
     uint64_t chained_far;         /* chains to a block out of B's reach, through the far jump */
     uint64_t code_writes_spared, code_reads_raced; /* writes to code pages that missed the code (HV_CODE_MASK); translations not kept for one */           /* code pages written: by EL0, by EL1, by a device or no CPU */
     uint64_t retrans_va, retrans_vapa, retrans_pa, retrans_pa_at[3]; /* translations of a VA (VA+PA, PA+flags) translated before: diagnostics */
-    uint64_t helper[12];      /* by HV_OP_* */
+    uint64_t helper[16];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;

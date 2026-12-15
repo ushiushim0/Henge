@@ -1,4 +1,5 @@
 #include "translate.h"
+#include "emulate.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -1224,7 +1225,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (rt_stolen && !plain_load && !(rmw && rs_stolen && rt == rs)) put(e, LDR_X(rt, 28, slot_of(op.rt)));
     if (rt2_stolen && rt2 != rt && !plain_load) put(e, LDR_X(rt2, 28, slot_of(op.rt2)));
 
-    uint32_t out;
+    uint32_t out, ext = 0;
     switch (op.kind) {
     case HV_MEM_PAIR: {
         uint32_t opc = op.vec ? op.size - 2u : (op.sign ? 1u : op.size == 3 ? 2u : 0u);
@@ -1257,11 +1258,22 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         break;
     default: /* ORDERED, CAS, ATOMIC: same instruction on the host address */
         out = (insn & ~(0x1fu << 5) & ~0x1fu) | A << 5 | rt;
-        if ((insn & 0x3f200c00) == 0x19000000) out &= ~(0x1ffu << 12); /* LDAPUR/STLUR: drop imm9 */
+        if ((insn & 0x3f200c00) == 0x19000000) { /* LDAPUR/STLUR: drop imm9 */
+            out &= ~(0x1ffu << 12);
+            uint32_t sz = insn >> 30, opc = (insn >> 22) & 3, lack = hv_host_missing();
+            if (lack & HV_FEAT_LRCPC2) { /* no LDAPUR here: STLR, or LDAPR (LDAR) and a sign extension */
+                if (opc == 0) out = sz << 30 | 0x089ffc00u | A << 5 | rt;
+                else out = sz << 30 | (lack & HV_FEAT_LRCPC ? 0x08dffc00u : 0x38bfc000u) | A << 5 | rt;
+                if (opc >= 2) ext = (opc == 2 ? 0x93400000u : 0x13000000u) | ((8u << sz) - 1) << 10 | rt << 5 | rt; /* SXTB/H/W */
+            }
+        } else if ((insn & 0x3ffffc00u) == 0x38bfc000u && (hv_host_missing() & HV_FEAT_LRCPC)) { /* LDAPR: LDAR */
+            out = (insn & 0xc0000000u) | 0x08dffc00u | A << 5 | rt;
+        }
         if (rmw) out = (out & ~(0x1fu << 16)) | rs << 16;
         break;
     }
     put(e, out);
+    if (ext) put(e, ext);
 
     if (rmw) {
         if (rs_stolen && op.kind == HV_MEM_CAS) put(e, STR_X(rs, 28, slot_of(op.rs)));
@@ -1725,6 +1737,10 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     }
     switch (kind) {
     case HV_INSN_COPY:
+        if (hv_host_missing() && (hv_emul_feature(insn) & hv_host_missing())) { /* this CPU lacks it (a Snapdragon 870 has ARMv8.2) */
+            put_helper(e, pc, insn, HV_OP_EMUL);
+            return 0;
+        }
         translate_copy(e, insn);
         return 0;
     case HV_INSN_PCREL:
@@ -2008,6 +2024,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
         if (kind == HV_INSN_COPY) {
             if ((insn & 0xfffff01fu) == 0xd503201fu) continue; /* hints (NOP, BTI): no register */
+            if (hv_host_missing() && (hv_emul_feature(insn) & hv_host_missing())) break; /* a helper call (hv_emulate): groups end */
             /* Track ADD/SUB Xb, Xb, #imm (64-bit, non-flag-setting) when base Xb has an active group. */
             if ((insn & 0xbf800000u) == 0x91000000u) {
                 int rd = (int)(insn & 31), rn = (int)((insn >> 5) & 31);

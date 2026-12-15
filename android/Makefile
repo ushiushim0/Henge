@@ -31,7 +31,7 @@ LDFLAGS = -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
 LIBS = -lm
 
 CORE = $(B)/core/classify.o $(B)/core/operands.o $(B)/core/translate.o $(B)/core/dispatch.o $(B)/core/mmu.o \
-       $(B)/core/memop.o $(B)/core/exception.o $(B)/core/sysreg.o $(B)/core/machine.o
+       $(B)/core/memop.o $(B)/core/exception.o $(B)/core/sysreg.o $(B)/core/machine.o $(B)/core/emulate.o
 COMPAT_OBJ = $(B)/android/compat/compat.o $(B)/android/compat/dispatch.o
 MBED_MIN = $(B)/mbedtls/aes.o $(B)/mbedtls/aesce.o $(B)/mbedtls/sha256.o $(B)/mbedtls/platform_util.o
 COMPAT = $(COMPAT_OBJ) $(MBED_MIN)
@@ -72,7 +72,7 @@ GPU = $(B)/android/host/pvg_stub.o
 GPU_LIBS =
 endif
 
-TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
+TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_emulate $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices
 
 all: $(TESTS) $(B)/hengevm
@@ -193,6 +193,8 @@ $(B)/test_jit_region: tests/test_jit_region.c $(B)/host/jit_region.o $(COMPAT)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
 $(B)/test_operands: tests/test_operands.c $(B)/gen/operand_cases.o $(B)/core/operands.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
+$(B)/test_emulate: tests/test_emulate.c tests/emulate_cases.h $(B)/core/emulate.o
+	$(CC) $(CFLAGS) -Itests $(LDFLAGS) tests/test_emulate.c $(B)/core/emulate.o -o $@
 $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
 $(B)/test_devices: tests/test_devices.c $(B)/gen/devices_programs.o $(B)/gen/harness.o $(ENGINE) $(DEV) $(B)/android/host/pvg_stub.o $(B)/android/host/net_stub.o

@@ -387,9 +387,20 @@ int hv_sysreg_msr(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     if (((insn >> 19) & 3) == 0) { /* MSR (immediate) to a PSTATE field */
         uint32_t op1 = (insn >> 16) & 7, op2 = (insn >> 5) & 7, imm = (insn >> 8) & 0xf;
         uint32_t field = op1 << 3 | op2;
-        if (cpu->el == 0 && field != 036 && field != 037 && field != 031 && field != 032) return undefined(cpu, pc);
+        if (cpu->el == 0 && field > 002 && field != 036 && field != 037 && field != 031 && field != 032) return undefined(cpu, pc);
         if (cpu->el == 0 && (field == 036 || field == 037) && !((cpu->sctlr_el1 >> 9) & 1)) return undefined(cpu, pc);
         switch (field) {
+        case 000: cpu->nzcv ^= 1u << 29; return 0;                                  /* CFINV */
+        case 001: {                                                                 /* XAFLAG */
+            uint64_t f = cpu->nzcv, z = f >> 30 & 1, cf = f >> 29 & 1;
+            cpu->nzcv = (f & ~0xf0000000ull) | ((cf | z) ^ 1) << 31 | (z & cf) << 30 | (cf | z) << 29 | ((cf ^ 1) & z) << 28;
+            return 0;
+        }
+        case 002: {                                                                 /* AXFLAG */
+            uint64_t f = cpu->nzcv, z = f >> 30 & 1, cf = f >> 29 & 1, v = f >> 28 & 1;
+            cpu->nzcv = (f & ~0xf0000000ull) | (z | v) << 30 | (cf & (v ^ 1)) << 29;
+            return 0;
+        }
         case 005: hv_sp_switch(cpu, cpu->el, imm & 1); break;                       /* SPSel */
         case 036: cpu->daif |= (uint64_t)imm << 6; break;                           /* DAIFSet */
         case 037: cpu->daif &= ~((uint64_t)imm << 6); break;                        /* DAIFClr */
