@@ -176,8 +176,11 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
     }
     setvbuf(stdout, NULL, _IONBF, 0);
 
-    /* Guest RAM as a memfd, which the GPU replayer maps again; its caches and scratch in the app's folders. */
-    setenv("HV_RAM_FILE", "memfd", 1);
+    /* Guest RAM as a memfd, which the GPU replayer maps again; its caches and scratch in the app's folders.
+       The app's storage-memory setting passes a path on the device's storage instead (setEnv before
+       start): the kernel then writes guest pages out to the file and reads them back, slow but not
+       counted as the app's memory. */
+    set_default("HV_RAM_FILE", "memfd");
     set_default("HV_RAM_NO_PREFAULT", "1");
     set_default("HV_SWITCH_FLUSH", "3");
     set_default("HV_SYNC_WAIT", "1");
@@ -715,7 +718,7 @@ JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_install(JNIEnv *env, jc
         }
     }
     if (!ecid) return (*env)->NewStringUTF(env, "The new Mac has no ECID in its machine.json.");
-    setenv("HV_RAM_FILE", "memfd", 1);
+    set_default("HV_RAM_FILE", "memfd"); /* or a file on storage (setEnv before install) */
     set_default("HV_RAM_NO_PREFAULT", "1");
     setenv("HV_WRITE_CACHE", "0", 1); /* the ~15 GB the restore writes: straight on (host/disk.c) */
     setenv("TMPDIR", work, 1);        /* the restore tools' scratch files */
