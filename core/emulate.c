@@ -160,10 +160,17 @@ static uint64_t f_add(int sz, uint64_t n, uint64_t m) {
     return bits_of(r, sz);
 }
 
-static uint64_t f_widen(uint64_t h) { /* half to single, exactly */
-    double r, rh = as_d(h);
-    __asm__ volatile("fcvt %s0, %h1" : "=w"(r) : "w"(rh));
-    return bits_of(r, 2);
+/* Half to single, exactly, as FMLAL unpacks its operands: FZ16 flushes a subnormal to zero (without
+   IDC), and a NaN keeps its bits, so a signaling NaN still wins over a quiet addend in FMADD. FCVT
+   would quiet it (and set IOC) and ignore FZ16. */
+static uint64_t f_widen(uint64_t h, uint64_t fpcr) {
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = h >> 10 & 31, frac = h & 0x3ff;
+    if (exp == 31) return sign | 0x7f800000u | frac << 13;
+    if (exp) return sign | (exp + 112) << 23 | frac << 13;
+    if (!frac || (fpcr >> 19 & 1)) return sign;
+    int e = 113; /* a subnormal: normalize */
+    while (!(frac & 0x400)) frac <<= 1, e--;
+    return sign | (uint32_t)e << 23 | (frac & 0x3ff) << 13;
 }
 
 /* ---- FlagM ---- */
@@ -194,7 +201,7 @@ static int fjcvtzs(HvCpu *c, uint32_t i) {
         fpsr_or(FPSR_IOC);
     } else if (exp == 0) { /* zero, subnormal */
         if (!frac) z = !sign;
-        else if (fpcr_get() >> 24 & 1) fpsr_or(FPSR_IDC), z = !sign; /* FZ: flushed to zero */
+        else if (fpcr_get() >> 24 & 1) fpsr_or(FPSR_IDC); /* FZ: flushed to zero, but not exact (Z clear) */
         else fpsr_or(FPSR_IXC);
     } else {
         uint64_t mant = frac | 1ull << 52, low;
@@ -394,10 +401,11 @@ static int fhm(HvCpu *c, uint32_t i) {
     }
     int lanes = q ? 4 : 2, off = upper ? lanes : 0;
     V n = vget(c, rn), m = vget(c, rm), d = vget(c, rd), r = d;
+    uint64_t fpcr = fpcr_get();
     for (int k = 0; k < lanes; k++) {
         uint64_t a = n.h[k + off], b = idx >= 0 ? m.h[idx] : m.h[k + off];
         if (sub) a = fneg(1, a);
-        r.s[k] = (uint32_t)f_madd(2, d.s[k], f_widen(a), f_widen(b));
+        r.s[k] = (uint32_t)f_madd(2, d.s[k], f_widen(a, fpcr), f_widen(b, fpcr));
     }
     vput(c, rd, r, q);
     return 0;
