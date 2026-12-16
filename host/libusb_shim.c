@@ -216,6 +216,14 @@ static void run(Xfer *x) {
     }
     if (t->type == LIBUSB_TRANSFER_TYPE_CONTROL) {
         struct libusb_control_setup *s = (struct libusb_control_setup *)t->buffer;
+        /* The device is a guest, which can be busy for far longer than a real
+           one: iBoot hashes a 373 MB ramdisk with SHA-512, and on a phone
+           without those instructions each is done in software, so it answers
+           the status request after the ramdisk only some 30 s later, past
+           libirecovery's 10 s. A device that is gone still fails at once. */
+        static int floor_ms = -1;
+        if (floor_ms < 0) floor_ms = getenv("HV_USB_CONTROL_MIN_MS") ? atoi(getenv("HV_USB_CONTROL_MIN_MS")) : 180000;
+        if (limit && limit < floor_ms) limit = floor_ms;
         int r = hv_usb_control(g_usb, s->bmRequestType, s->bRequest, libusb_le16_to_cpu(s->wValue),
                                libusb_le16_to_cpu(s->wIndex), t->buffer + 8, libusb_le16_to_cpu(s->wLength),
                                limit ? limit : 60000);
