@@ -281,6 +281,24 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
     return 0;
 }
 
+/* diagnose(dir): android/host/diag.c's report of this phone, as text; dir is where to try a file
+   mapping (the app's files). Starts nothing; safe in any process. */
+void hv_diagnose(FILE *f, const char *dir);
+JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_diagnose(JNIEnv *env, jclass cls, jstring jdir) {
+    (void)cls;
+    char dir[512];
+    jstr(env, jdir, dir, sizeof dir);
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);
+    if (!f) return (*env)->NewStringUTF(env, "diagnostics: open_memstream failed\n");
+    hv_diagnose(f, dir);
+    fclose(f);
+    jstring s = (*env)->NewStringUTF(env, buf ? buf : "");
+    free(buf);
+    return s;
+}
+
 /* setEnv("NAME=value;NAME=value") before start. */
 JNIEXPORT void JNICALL Java_dev_hayate_android_Native_setEnv(JNIEnv *env, jclass cls, jstring jwords) {
     (void)cls;

@@ -43,7 +43,7 @@ DEV = $(B)/devices/pvg_lite.o $(B)/devices/gicv3.o $(B)/devices/timer.o $(B)/dev
       $(B)/devices/virtio_net.o $(B)/devices/virtio_input.o $(B)/devices/virtio_snd.o $(B)/devices/virtio_usb.o \
       $(B)/devices/virtio_balloon.o $(B)/devices/xhci.o $(B)/devices/vmapple.o $(B)/devices/aes.o $(B)/devices/pl061.o \
       $(B)/android/host/pvg_capture.o $(B)/android/host/debug.o
-VM = $(B)/host/vm.o $(B)/host/usb_host.o $(B)/android/host/audio_android.o $(B)/android/host/adpf.o $(B)/android/host/balloon_auto.o
+VM = $(B)/host/vm.o $(B)/host/usb_host.o $(B)/android/host/audio_android.o $(B)/android/host/adpf.o $(B)/android/host/balloon_auto.o $(B)/android/host/diag.o
 # The guest's network: NET=1 (the default) is user-mode NAT through libslirp (host/net_slirp.c, as on
 # the Mac and iOS), built from android/third_party/libslirp with a small stand-in for the part of GLib
 # it uses (android/third_party/glib-shim), and the guest's DNS through Android's resolver
@@ -193,6 +193,13 @@ $(B)/test_jit_region: tests/test_jit_region.c $(B)/host/jit_region.o $(COMPAT)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
 $(B)/test_operands: tests/test_operands.c $(B)/gen/operand_cases.o $(B)/core/operands.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
+# The hardware's results for android/host/diag.c: run on a CPU that has every emulated instruction,
+# its output becomes android/host/emul_golden.h.
+$(B)/gen_emul_golden: tests/gen_emul_golden.c tests/emulate_cases.h android/host/emul_vectors.h $(B)/core/emulate.o
+	$(CC) $(CFLAGS) -Itests -Iandroid/host $(LDFLAGS) tests/gen_emul_golden.c $(B)/core/emulate.o -o $@
+
+$(B)/android/host/diag.o: android/host/emul_vectors.h android/host/emul_golden.h
+
 $(B)/test_emulate: tests/test_emulate.c tests/emulate_cases.h $(B)/core/emulate.o
 	$(CC) $(CFLAGS) -Itests $(LDFLAGS) tests/test_emulate.c $(B)/core/emulate.o -o $@
 $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
