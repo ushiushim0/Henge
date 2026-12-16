@@ -28,6 +28,22 @@
 uint64_t hv_android_cnt_mult = 1ull << 32;
 uint64_t hv_android_cnt_freq = 24000000;
 static unsigned long g_hwcap1, g_hwcap2;
+
+/* The host's HWCAP and HWCAP2. HV_HOST_HWCAP / HV_HOST_HWCAP2 (hex) stand in for them, to run
+   on this phone as on another CPU (a Snapdragon 870: HV_HOST_HWCAP=119fff HV_HOST_HWCAP2=0):
+   what is emulated, what the guest is told, SB and LSE all follow them. Read when first asked,
+   after the app's setEnv. */
+void hv_android_hwcaps(unsigned long *h1, unsigned long *h2) {
+    static int done;
+    static unsigned long o1, o2;
+    if (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+        const char *a = getenv("HV_HOST_HWCAP"), *b = getenv("HV_HOST_HWCAP2");
+        o1 = a && *a ? strtoul(a, NULL, 16) : (g_hwcap1 ? g_hwcap1 : getauxval(AT_HWCAP));
+        o2 = b && *b ? strtoul(b, NULL, 16) : (g_hwcap2 ? g_hwcap2 : getauxval(AT_HWCAP2));
+        __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+    }
+    *h1 = o1, *h2 = o2;
+}
 static uint64_t g_dczid = 4;
 
 /* Before main, and before any constructor that might read the clock (priority 101 runs first). */
@@ -52,8 +68,23 @@ static uint64_t mask_nibble(uint64_t v, int shift, int keep) {
 }
 
 void hv_android_id_regs(uint64_t *pfr0, uint64_t *isar0, uint64_t *isar1, uint64_t *dczid) {
-    unsigned long h1 = g_hwcap1 ? g_hwcap1 : getauxval(AT_HWCAP);
-    unsigned long h2 = g_hwcap2 ? g_hwcap2 : getauxval(AT_HWCAP2);
+    unsigned long h1, h2;
+    hv_android_hwcaps(&h1, &h2);
+    /* What core/emulate.c does in software when the host lacks it (FlagM, JSCVT, FCMA, FRINTTS,
+       SHA3, SHA512, FHM, LRCPC2) and SB (a DSB and an ISB in its place, translate.c) are
+       reported as present whatever the host has: macOS and iBoot are only ever run on CPUs
+       with them and choose other, untried paths without them (issue #1: iBootStage2
+       panicked in the restore on a Snapdragon 870). HV_ID_HOST_ONLY=1: report only what the
+       host has, as before. */
+    static int host_only = -1;
+    if (host_only < 0) host_only = getenv("HV_ID_HOST_ONLY") != NULL;
+    if (!host_only) {
+        unsigned long emulated = HWCAP_FLAGM | HWCAP_JSCVT | HWCAP_FCMA | HWCAP_SHA3 | HWCAP_ASIMDFHM | HWCAP_SB;
+        if (h1 & HWCAP_SHA2) emulated |= HWCAP_SHA512; /* SHA-256 itself is not emulated */
+        if (h1 & (HWCAP_LRCPC | HWCAP_ILRCPC)) emulated |= HWCAP_ILRCPC;
+        h1 |= emulated;
+        h2 |= HWCAP2_FRINT;
+    }
     /* Start from Henge's safe translatable M1 feature subset and clear anything the host lacks. */
     uint64_t p0 = 0x1100000001110011ull;
     uint64_t i0 = 0x0011100110212120ull;
@@ -87,12 +118,14 @@ void hv_android_id_regs(uint64_t *pfr0, uint64_t *isar0, uint64_t *isar1, uint64
 }
 
 int hv_android_has_atomics(void) {
-    unsigned long h1 = g_hwcap1 ? g_hwcap1 : getauxval(AT_HWCAP);
+    unsigned long h1, h2;
+    hv_android_hwcaps(&h1, &h2);
     return (h1 & HWCAP_ATOMICS) != 0;
 }
 
 int hv_android_has_sb(void) {
-    unsigned long h1 = g_hwcap1 ? g_hwcap1 : getauxval(AT_HWCAP);
+    unsigned long h1, h2;
+    hv_android_hwcaps(&h1, &h2);
     return (h1 & HWCAP_SB) != 0;
 }
 
@@ -129,7 +162,11 @@ static const Feature features[] = {
 };
 
 int hv_android_check_cpu(FILE *report) {
-    unsigned long h1 = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2);
+    unsigned long h1, h2;
+    hv_android_hwcaps(&h1, &h2);
+    if (report && (getenv("HV_HOST_HWCAP") || getenv("HV_HOST_HWCAP2")))
+        fprintf(report, "  (as another CPU: HV_HOST_HWCAP %lx HV_HOST_HWCAP2 %lx; this one's are %lx %lx)\n", h1, h2,
+                getauxval(AT_HWCAP), getauxval(AT_HWCAP2));
     int missing = 0;
     for (size_t i = 0; i < sizeof features / sizeof *features; i++) {
         unsigned long have = features[i].hwcap2 ? h2 : h1;

@@ -10,6 +10,10 @@
 #if defined(__linux__)
 #include <sys/auxv.h>
 #endif
+#if defined(__ANDROID__)
+/* android/compat: HWCAP, or HV_HOST_HWCAP. Weak: the tests link emulate.o on its own. */
+__attribute__((weak)) void hv_android_hwcaps(unsigned long *h1, unsigned long *h2);
+#endif
 
 /* ---- What the host lacks ---- */
 
@@ -40,8 +44,13 @@ uint32_t hv_host_missing(void) {
     uint32_t m = __atomic_load_n(&missing, __ATOMIC_RELAXED);
     if (m != ~0u) return m;
     m = 0;
-#if defined(__linux__)
+#if defined(__ANDROID__)
     unsigned long h1 = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2);
+    if (hv_android_hwcaps) hv_android_hwcaps(&h1, &h2);
+#elif defined(__linux__)
+    unsigned long h1 = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2);
+#endif
+#if defined(__linux__)
     if (!(h1 & 1ul << 27)) m |= HV_FEAT_FLAGM;
     if (!(h1 & 1ul << 13)) m |= HV_FEAT_JSCVT;
     if (!(h1 & 1ul << 14)) m |= HV_FEAT_FCMA;
@@ -411,8 +420,38 @@ static int fhm(HvCpu *c, uint32_t i) {
     return 0;
 }
 
+/* How many of each were done, and the last few, for the log when the machine stops. */
+static uint64_t counts[9];
+static struct {
+    uint64_t pc;
+    uint32_t insn;
+} recent[16];
+static uint32_t recent_at;
+uint64_t hv_emul_rewrites;
+
+void hv_emul_report(FILE *f) {
+    static const char *names[] = {"flagm", "jscvt", "fcma", "frintts", "sha3", "sha512", "fhm", "lrcpc", "lrcpc2"};
+    uint32_t lack = hv_host_missing();
+    if (!lack) return;
+    fprintf(f, "hayate: done in software so far:");
+    for (int k = 0; k < 7; k++)
+        if (lack & 1u << k) fprintf(f, " %s %llu", names[k], (unsigned long long)__atomic_load_n(&counts[k], __ATOMIC_RELAXED));
+    fprintf(f, "; %llu LDAPUR/STLUR rewritten\n", (unsigned long long)__atomic_load_n(&hv_emul_rewrites, __ATOMIC_RELAXED));
+    uint32_t at = __atomic_load_n(&recent_at, __ATOMIC_RELAXED);
+    if (!at) return;
+    fprintf(f, "  the last ones (guest pc: instruction):");
+    for (uint32_t k = at > 16 ? at - 16 : 0; k < at; k++) fprintf(f, " %llx:%08x", (unsigned long long)recent[k % 16].pc, recent[k % 16].insn);
+    fprintf(f, "\n");
+}
+
 int hv_emulate(HvCpu *cpu, uint32_t insn) {
-    switch (hv_emul_feature(insn)) {
+    uint32_t feat = hv_emul_feature(insn);
+    if (feat) {
+        __atomic_fetch_add(&counts[__builtin_ctz(feat)], 1, __ATOMIC_RELAXED);
+        uint32_t k = __atomic_fetch_add(&recent_at, 1, __ATOMIC_RELAXED) % 16;
+        recent[k].pc = cpu->pc, recent[k].insn = insn;
+    }
+    switch (feat) {
     case HV_FEAT_FLAGM: return flagm(cpu, insn);
     case HV_FEAT_JSCVT: return fjcvtzs(cpu, insn);
     case HV_FEAT_FCMA:

@@ -100,6 +100,7 @@ static void on_machine_exit(int reason) {
              (unsigned long long)c->pc, c->el, seconds_since_start());
     fprintf(stderr, "\nhayate: the machine stopped (%s) after %.1f s, halted %u\n", hv_vm_reason_name(reason), seconds_since_start(), c->halted);
     hv_android_report_cpu0(stderr);
+    hv_emul_report(stderr);
     hv_vm_flush_disks();
     /* PSCI SYSTEM_OFF (1) or SYSTEM_RESET (2), else stopped (3 by the host, 4 the guest's panic, or an error) */
     state = c->halted == 1 ? SHUT_DOWN : c->halted == 2 ? RESET : STOPPED;

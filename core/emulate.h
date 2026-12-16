@@ -30,5 +30,10 @@ uint32_t hv_emul_feature(uint32_t insn);
    host's FPCR and FPSR, which are the guest's while it runs. 0, or -1 when it
    is none of them (undefined). */
 int hv_emulate(HvCpu *cpu, uint32_t insn);
+/* How many were emulated, and the last few, for a log; nothing on a host that lacks none. */
+#include <stdio.h>
+void hv_emul_report(FILE *f);
+/* LDAPUR/STLUR written as LDAPR/LDAR/STLR so far (translate.c). */
+extern uint64_t hv_emul_rewrites;
 
 #endif

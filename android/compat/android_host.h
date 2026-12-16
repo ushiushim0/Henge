@@ -11,6 +11,7 @@ int hv_android_check_cpu(FILE *report);
 void hv_android_id_regs(uint64_t *pfr0, uint64_t *isar0, uint64_t *isar1, uint64_t *dczid);
 int hv_android_has_atomics(void);
 int hv_android_has_sb(void);
+void hv_android_hwcaps(unsigned long *h1, unsigned long *h2);
 
 /* compat/mach/mach_time.h */
 extern uint64_t hv_android_cnt_mult, hv_android_cnt_freq;

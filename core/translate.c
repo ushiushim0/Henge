@@ -1262,6 +1262,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             out &= ~(0x1ffu << 12);
             uint32_t sz = insn >> 30, opc = (insn >> 22) & 3, lack = hv_host_missing();
             if (lack & HV_FEAT_LRCPC2) { /* no LDAPUR here: STLR, or LDAPR (LDAR) and a sign extension */
+                __atomic_fetch_add(&hv_emul_rewrites, 1, __ATOMIC_RELAXED);
                 if (opc == 0) out = sz << 30 | 0x089ffc00u | A << 5 | rt;
                 else out = sz << 30 | (lack & HV_FEAT_LRCPC ? 0x08dffc00u : 0x38bfc000u) | A << 5 | rt;
                 if (opc >= 2) ext = (opc == 2 ? 0x93400000u : 0x13000000u) | ((8u << sz) - 1) << 10 | rt << 5 | rt; /* SXTB/H/W */
