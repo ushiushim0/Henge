@@ -428,6 +428,7 @@ static struct {
 } recent[16];
 static uint32_t recent_at;
 uint64_t hv_emul_rewrites;
+__thread uint64_t hv_emul_at;
 
 void hv_emul_report(FILE *f) {
     static const char *names[] = {"flagm", "jscvt", "fcma", "frintts", "sha3", "sha512", "fhm", "lrcpc", "lrcpc2"};
@@ -449,7 +450,7 @@ int hv_emulate(HvCpu *cpu, uint32_t insn) {
     if (feat) {
         __atomic_fetch_add(&counts[__builtin_ctz(feat)], 1, __ATOMIC_RELAXED);
         uint32_t k = __atomic_fetch_add(&recent_at, 1, __ATOMIC_RELAXED) % 16;
-        recent[k].pc = cpu->pc, recent[k].insn = insn;
+        recent[k].pc = hv_emul_at, recent[k].insn = insn;
     }
     switch (feat) {
     case HV_FEAT_FLAGM: return flagm(cpu, insn);

@@ -661,6 +661,7 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_WFE:
         return wfe(cpu);
     case HV_OP_EMUL:
+        hv_emul_at = info->pc;
         if (hv_emulate(cpu, info->insn) == 0) return 0;
         hv_raise_undef(cpu, info->pc);
         return 1;

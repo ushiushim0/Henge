@@ -35,5 +35,7 @@ int hv_emulate(HvCpu *cpu, uint32_t insn);
 void hv_emul_report(FILE *f);
 /* LDAPUR/STLUR written as LDAPR/LDAR/STLR so far (translate.c). */
 extern uint64_t hv_emul_rewrites;
+/* The guest address of the instruction hv_emulate is about to do (dispatch.c sets it), for the log. */
+extern __thread uint64_t hv_emul_at;
 
 #endif
